@@ -634,7 +634,9 @@ function ChargeSetModal({ sets, services, stock, shopStock, pins = [], onSave, o
 
 function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shopStock = [], allPets, appointments = [], queue = [], onReassignVisitStaff, onBack, onFinish, onAddVet, onDeleteVet, onAddAssistant, onDeleteAssistant, onAddAdmitted, onUpdateAdmitted, onDischargeAdmitted, onAddAdmitPayment, onDeleteAdmitPayment, onAddAppointment, onUpdateAppointment, onDeleteAppointment, pushToast, onUpdatePet, onUpdateOwnerFor, onUpdateVisit, onAddService, onDeleteService, onUpdateService, onSaveDraft, previewReceiptNo, notePresets, onSavePresets, chargeSets = [], onSaveChargeSets, chargePins = [], onSaveChargePins }) {
   const latestWeight = pet.visits.length ? pet.visits[0].weight : pet.weight;
-  const draft = queueItem?.draft;
+  // เคสที่ชำระแล้ว: ร่างที่ค้างจากก่อนปิดเคส (ไม่มีป้าย onDone) เก่ากว่าประวัติ/ใบเสร็จ → ไม่ใช้
+  // ไม่งั้นเปิดเคสเดิมแล้วบิลว่าง กดบันทึก = ยกเลิกใบเสร็จทั้งใบ
+  const draft = (queueItem?.status === 'done' && queueItem?.draft && !queueItem.draft.onDone) ? null : queueItem?.draft;
   // เคสที่บันทึกประวัติไปแล้ว (ส่งแคชเชียร์/ชำระแล้ว) เปิดกลับเข้ามาใหม่ ต้องเห็นของเดิมครบทุกช่อง
   // ไม่งั้นกดบันทึกซ้ำ = เขียนทับด้วยค่าว่าง และรายการในบิลหายทั้งใบ
   const savedVisit = queueItem?.q ? (pet.visits || []).find((v) => String(v.q || '') === String(queueItem.q)) : null;

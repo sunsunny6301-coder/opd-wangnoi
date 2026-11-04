@@ -62,6 +62,19 @@ function mergeAdmitted(b, m, t) {
 }
 function _mergeSeq(m, t) { const out = { ...(t || {}) }; Object.keys(m || {}).forEach((y) => { out[y] = Math.max(Number(out[y] || 0), Number((m || {})[y] || 0)); }); return out; }
 function _mergeVoids(m, t) { const out = {}; const ys = new Set([...Object.keys(m || {}), ...Object.keys(t || {})]); ys.forEach((y) => { out[y] = [...new Set([...(((m || {})[y]) || []), ...(((t || {})[y]) || [])])]; }); return out; }
+// void pool แบบ 3-way: เลขที่ "ฝ่ายหนึ่งหยิบไปใช้แล้ว" (เคยอยู่ในฐาน แต่หายจากฝ่ายนั้น) ต้องหายจาก pool ด้วย
+// เดิมใช้ union → เครื่องที่ยังเห็นเลขค้างใน pool เติมกลับเข้าไปทุกครั้ง แล้ว mergeReceipts ตัดใบใหม่ที่ใช้เลขนั้นทิ้ง
+// (ต้นเหตุ 4 พ.ย. 69: ใบเสร็จหาย 6 ใบ ทุกใบหยิบเลข 03206 ซ้ำแล้วโดนตัด · เลขรันค้างที่ 03207)
+function _mergeVoids3(b, m, t) {
+  const out = {}; const ys = new Set([...Object.keys(m || {}), ...Object.keys(t || {})]);
+  ys.forEach((y) => {
+    const bs = new Set((((b || {})[y]) || []).map(Number)), ms = new Set((((m || {})[y]) || []).map(Number)), ts = new Set((((t || {})[y]) || []).map(Number));
+    const all = new Set([...ms, ...ts]);
+    // อยู่ทั้งสองฝ่าย = คงไว้ · อยู่ฝ่ายเดียว = เก็บเฉพาะที่ฝ่ายนั้นเพิ่งยกเลิกเพิ่ม (ไม่อยู่ในฐาน) · อยู่ในฐานแต่อีกฝ่ายเอาออก = ถูกใช้แล้ว → ตัด
+    out[y] = [...all].filter((n) => (ms.has(n) && ts.has(n)) || !bs.has(n));
+  });
+  return out;
+}
 function _union(a, b) { return [...new Set([...(a || []), ...(b || [])])]; }
 // ซ่อมอัตโนมัติ: คิวที่ "ออกใบเสร็จแล้ว" ต้องเป็นสถานะเสร็จแล้วเสมอ
 // กันกรณีเครื่องที่ยังรันโค้ดเก่า/ข้อมูลเก่า ไป revert สถานะกลับเป็นกำลังตรวจ
@@ -85,6 +98,8 @@ function healQueue(queue, receipts) {
   });
   return changed ? out : (queue || []);
 }
+// ปิดเคส/ส่งแคชเชียร์แล้ว → ทิ้งร่าง "เก็บไว้ก่อน" ของคิวนั้น (ร่างเก่ามาก่อนประวัติตอนเปิดเคส → บิลกลายเป็นว่าง)
+function _noDraft(x) { if (!x || !('draft' in x)) return x; const { draft, ...rest } = x; return rest; }
 // ── ตัวช่วยเรื่องเลขใบเสร็จ ──
 function _voidSetOf(voids) { const s = {}; Object.keys(voids || {}).forEach((y) => { s[y] = new Set((voids[y] || []).map(Number)); }); return s; }
 function _parseNo(no) { const p = String(no).split('-'); return { year: parseInt(p[1], 10) || 0, seq: parseInt(p[2], 10) || 0 }; }
@@ -115,7 +130,9 @@ function mergeReceipts(base, mine, theirs, voids, seqIn) {
       if (_rcptNatKey(m) === _rcptNatKey(t)) kept.push((b && JSON.stringify(m) === JSON.stringify(b)) ? t : m); // ใบเดียวกัน → 3-way
       else { kept.push(m); collisions.push(t); }                                                                // เลขซ้ำคนละเคส
     } else {                                    // มีข้างเดียว: ยกเลิกจริง(อยู่ใน void)→ตัด · ไม่งั้นเก็บ (กันหลุด)
-      if (isVoided(no)) log.push(`ยกเลิก ${no}`); else kept.push(m || t);
+      // ใบที่ไม่อยู่ในฐาน = เพิ่งออกใหม่ (อาจหยิบเลขจาก pool มาใช้) → เก็บเสมอ ห้ามตัดเพราะเลขยังค้างใน pool ของอีกเครื่อง
+      // ตัดได้เฉพาะใบที่ "เคยมีในฐาน" แล้วฝ่ายหนึ่งยกเลิก (เลขเข้า pool)
+      if (b && isVoided(no)) log.push(`ยกเลิก ${no}`); else kept.push(m || t);
     }
   });
   const seq = { ...(seqIn || {}) };
@@ -202,7 +219,7 @@ if (typeof window !== 'undefined') { window.__healAppointments = healAppointment
 // รวมทั้ง state: scalar/ตั้งค่า = ของเราชนะ · collection = 3-way merge · เลขใบเสร็จ = กันหาย/กันซ้ำ · voids = union (ลบเลขที่ใช้อยู่)
 function mergeState(base, mine, theirs) {
   base = base || {}; const M = mine || {}, T = theirs || {};
-  const voidsMerged = _mergeVoids(M.receiptVoids, T.receiptVoids);
+  const voidsMerged = _mergeVoids3(base.receiptVoids, M.receiptVoids, T.receiptVoids);
   const seqMerged = _mergeSeq(M.receiptSeq, T.receiptSeq);
   const mr = mergeReceipts(base.receipts, M.receipts, T.receipts, voidsMerged, seqMerged);
   const mergedReceipts = mr.receipts;
@@ -564,7 +581,8 @@ function App() {
     pushToast(`อัปเดต "${updated.name}" แล้ว`);
   };
   const saveDraft = (qNo, draft) => {
-    setState((s) => ({ ...s, queue: s.queue.map((x) => x.q === qNo ? { ...x, draft } : x) }));
+    // ร่างที่เก็บ "หลังปิดเคสแล้ว" (กำลังแก้เคสที่ชำระแล้ว) ติดป้าย onDone — หน้าเคสจะใช้เฉพาะร่างแบบนี้กับเคสที่เสร็จแล้ว
+    setState((s) => ({ ...s, queue: s.queue.map((x) => x.q === qNo ? { ...x, draft: x.status === 'done' ? { ...draft, onDone: true } : draft } : x) }));
   };
 
   const cancelQueue = (item) => {
@@ -681,6 +699,43 @@ function App() {
       });
     }, 12000);
     return () => clearInterval(iv);
+  }, []);
+
+  // มีเวอร์ชันใหม่ขึ้นเว็บ → แท็บที่เปิดค้างไว้ต้องได้โค้ดใหม่ (โค้ดเก่าที่ค้างอยู่ merge ผิดแบบเดิมต่อได้)
+  // เช็ค version.json ทุก 1 นาที · รีเฟรชเองเมื่อปลอดภัย (ข้อมูลเซฟขึ้นคลาวด์แล้ว + อยู่หน้าคิว ไม่ได้เปิดเคส/ไม่มีคนใช้งาน 3 นาที หรือสลับไปแท็บอื่น)
+  const [newBuild, setNewBuild] = useState(false);
+  const lastInputAt = useRef(Date.now());
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  // กดรีเฟรชเอง: รอให้งานล่าสุดเซฟขึ้นคลาวด์ก่อน (เปิดใหม่จะโหลดจากคลาวด์ — ของที่ยังไม่เซฟจะหาย)
+  const reloadWhenSaved = () => {
+    const go = () => {
+      let same = false; try { same = JSON.stringify(stateRef.current) === baseStrRef.current; } catch (e) {}
+      if (!savingRef.current && same) window.location.reload(); else setTimeout(go, 500);
+    };
+    go();
+  };
+  const safeToReloadRef = useRef(false);
+  safeToReloadRef.current = page === 'dashboard' && !caseCtx && !payFor;
+  useEffect(() => {
+    const mine = window.__BUILD;
+    if (!mine) return;   // เปิดจากไฟล์ทดสอบ/ไม่มีเลขเวอร์ชัน → ไม่เช็ค
+    const touch = () => { lastInputAt.current = Date.now(); };
+    ['pointerdown', 'keydown'].forEach((e) => window.addEventListener(e, touch, true));
+    let found = false;
+    const settled = () => !savingRef.current && baseStrRef.current != null && (() => { try { return JSON.stringify(stateRef.current) === baseStrRef.current; } catch (e) { return false; } })();
+    const tryReload = () => {
+      if (!found || !settled() || !safeToReloadRef.current) return;
+      if (document.hidden || Date.now() - lastInputAt.current > 3 * 60000) window.location.reload();
+    };
+    const check = () => fetch('/version.json?t=' + Date.now(), { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((v) => { if (v && v.build && v.build !== mine) { found = true; setNewBuild(true); tryReload(); } })
+      .catch(() => {});
+    const iv = setInterval(() => { if (found) tryReload(); else check(); }, 60000);
+    const onVis = () => { if (document.hidden) tryReload(); };
+    document.addEventListener('visibilitychange', onVis);
+    return () => { clearInterval(iv); document.removeEventListener('visibilitychange', onVis); ['pointerdown', 'keydown'].forEach((e) => window.removeEventListener(e, touch, true)); };
   }, []);
 
   // Close nav on ESC
@@ -1124,20 +1179,26 @@ function App() {
           newReceipts = exists
             ? newReceipts.map((r) => r.no === prevReceipt.no ? { ...r, ...built } : r)
             : [...newReceipts, built];
+          // ออกใบใหม่ด้วยเลขเดิม → เลขนี้ต้องไม่ค้างใน pool (ไม่งั้นเครื่องอื่นหยิบไปซ้ำ/merge ตัดทิ้ง)
+          if (!exists) {
+            const { year: ry, seq: rs } = _parseNo(prevReceipt.no);
+            const cur = (s.receiptVoids || {})[ry] || [];
+            if (cur.includes(rs)) con = { receiptSeq: s.receiptSeq || {}, receiptVoids: { ...(s.receiptVoids || {}), [ry]: cur.filter((n) => n !== rs) } };
+          }
         }
-        newQueue = queueItem?.q ? newQueue.map((x) => x.q === queueItem.q ? { ...x, paid: noCharge ? 0 : total } : x) : newQueue;
+        newQueue = queueItem?.q ? newQueue.map((x) => x.q === queueItem.q ? { ..._noDraft(x), paid: noCharge ? 0 : total } : x) : newQueue;
       } else if (status === 'paid' && noCharge) {
         // ── ปิดเคสแบบไม่มีค่าใช้จ่าย: เข้า "เสร็จแล้ว" ตามปกติ แต่ไม่ออกใบเสร็จ ──
-        newQueue = queueItem?.q ? newQueue.map((x) => x.q === queueItem.q ? { ...x, status: 'done', paid: 0, doneDate: todayISO() } : x) : newQueue;
+        newQueue = queueItem?.q ? newQueue.map((x) => x.q === queueItem.q ? { ..._noDraft(x), status: 'done', paid: 0, doneDate: todayISO() } : x) : newQueue;
       } else if (status === 'paid') {
         con = consumeReceipt(receipt, s);
         newReceipts = [...newReceipts, applyBillEdits({ no: receipt.no, date: todayISO(), type: 'opd', svcType: queueItem?.type || null, petName: updatedPet.name, ownerName: updatedPet.owner.name, hn: updatedPet.hn, q: queueItem?.q || '', items: receiptItems, method: payMethod || 'เงินสด', total, noVat: noVatAmt }, billEdits)];
-        newQueue = queueItem?.q ? newQueue.map((x) => x.q === queueItem.q ? { ...x, status: 'done', paid: total, doneDate: todayISO() } : x) : newQueue;
+        newQueue = queueItem?.q ? newQueue.map((x) => x.q === queueItem.q ? { ..._noDraft(x), status: 'done', paid: total, doneDate: todayISO() } : x) : newQueue;
         // ตัดสต็อก: รายการเพ็ทช้อป (origin='shop') ตัดจากคลังเพ็ทช้อป, ที่เหลือตัดจากคลังคลินิก
         [newStock] = deductStock(newStock, charges.filter((c) => c[3] && c[4] !== 'shop').map((c) => ({ stockId: c[3], qty: c[1] })));
         [newShopStock] = deductStock(newShopStock, charges.filter((c) => c[3] && c[4] === 'shop').map((c) => ({ stockId: c[3], qty: c[1] })));
       } else if (status === 'cashier') {
-        newQueue = queueItem?.q ? newQueue.map((x) => x.q === queueItem.q ? { ...x, status: 'cashier', charges } : x) : newQueue;
+        newQueue = queueItem?.q ? newQueue.map((x) => x.q === queueItem.q ? { ..._noDraft(x), status: 'cashier', charges } : x) : newQueue;
       }
       return { ...s, pets: newPets, queue: newQueue, receipts: newReceipts, receiptSeq: con.receiptSeq, receiptVoids: con.receiptVoids, stock: newStock, shopStock: newShopStock,
         appointments: visit.date === todayISO() ? markApptArrived(s.appointments, updatedPet.hn) : s.appointments };
@@ -1178,7 +1239,7 @@ function App() {
         ...s,
         stock: newStock,
         shopStock: newShopStock,
-        queue: s.queue.map((x) => x.q === payFor.q ? { ...x, status: 'done', paid: noCharge ? 0 : total, doneDate: todayISO() } : x),
+        queue: s.queue.map((x) => x.q === payFor.q ? { ..._noDraft(x), status: 'done', paid: noCharge ? 0 : total, doneDate: todayISO() } : x),
         receipts: noCharge ? (s.receipts || []) : [...(s.receipts || []), applyBillEdits({
           no, date: todayISO(), type: 'opd',
           petName: payFor.petName, ownerName: petObj.owner?.name || '-',
@@ -1336,6 +1397,12 @@ function App() {
 
   return (
     <div className="app-shell">
+      {newBuild ? (
+        <div className="no-print" style={{ position: 'fixed', top: 0, left: 0, right: 0, zIndex: 9999, background: 'var(--navy)', color: '#fff', padding: '8px 14px', display: 'flex', gap: 10, alignItems: 'center', justifyContent: 'center', flexWrap: 'wrap', fontSize: 14 }}>
+          <span>🔄 มีเวอร์ชันใหม่ของระบบ — กรุณารีเฟรชเพื่อให้ข้อมูลตรงกันทุกเครื่อง</span>
+          <button className="btn btn-sm" style={{ background: '#fff', color: 'var(--navy)' }} onClick={reloadWhenSaved}>รีเฟรชตอนนี้</button>
+        </div>
+      ) : null}
       {/* backdrop */}
       <div className={'nav-backdrop' + (navOpen ? ' nav-open' : '')} onClick={() => setNavOpen(false)} />
 

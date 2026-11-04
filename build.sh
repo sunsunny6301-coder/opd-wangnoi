@@ -7,6 +7,7 @@ cd "$(dirname "$0")"
 
 OUT="OPD วังน้อยสัตวแพทย์.html"
 LOGO_B64=$(base64 -w0 _design/opd/project/assets/logo.jpg)
+BUILD_ID=$(date +%Y%m%d%H%M%S)
 
 {
 cat <<'HEAD'
@@ -62,6 +63,7 @@ echo '</script>'
 
 echo '<script>'
 printf 'window.LOGO_SRC = "data:image/jpeg;base64,%s";\n' "$LOGO_B64"
+printf 'window.__BUILD = "%s";\n' "$BUILD_ID"
 cat src/data.js
 echo '</script>'
 
@@ -81,3 +83,6 @@ TAIL
 cp "$OUT" index.html
 
 ls -la "$OUT" index.html
+
+# เลขเวอร์ชันให้แท็บที่เปิดค้างอยู่เช็คว่ามีเวอร์ชันใหม่ (แอปดึงไฟล์นี้ทุกนาที → รีเฟรชเอง/ขึ้นแถบเตือน)
+printf '{"build":"%s"}\n' "$BUILD_ID" > version.json
