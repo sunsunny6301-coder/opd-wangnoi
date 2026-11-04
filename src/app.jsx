@@ -256,6 +256,9 @@ if (typeof window !== 'undefined') window.__mergeState = mergeState;
 // คืน { ok, state (ผลสุดท้ายที่อยู่บนคลาวด์), ts (updated_at รูปแบบ canonical จากคลาวด์) }
 async function cloudSave(client, expectedTs, baseState, myState, depth) {
   depth = depth || 0;
+  // ด่านสุดท้ายก่อนเขียน: ใบเสร็จที่มีบนคลาวด์ (ฐาน) ต้องไม่หายไปเฉยๆ — หายได้เฉพาะที่ยกเลิกจริง (เลขอยู่ใน pool)
+  const g = guardReceipts(baseState, myState);
+  if (g.restored.length) { myState = g.state; _notifyReceiptGuard(g.restored); }
   const ts = new Date().toISOString();
   let q = client.from('app_state').update({ data: myState, updated_at: ts }).eq('id', 'main');
   if (expectedTs) q = q.eq('updated_at', expectedTs);
@@ -275,6 +278,95 @@ async function cloudSave(client, expectedTs, baseState, myState, depth) {
   return cloudSave(client, cur.updated_at, cur.data || {}, merged, depth + 1);  // base = ของเขา, mine = merged
 }
 if (typeof window !== 'undefined') window.__cloudSave = cloudSave;
+
+// ════════ ตัวกันใบเสร็จหาย (ก่อนเขียนคลาวด์ทุกครั้ง) ════════
+// ใบที่อยู่ในฐาน (คลาวด์ล่าสุดที่เครื่องนี้รู้) แต่หายจาก state ที่จะเขียน และเลขไม่ได้อยู่ใน void pool = หลุด ไม่ใช่ยกเลิก
+// → ใส่กลับก่อนเขียนเสมอ (ยกเว้นตอนกู้ข้อมูลจากไฟล์สำรอง ที่ตั้งใจเขียนทับทั้งระบบ)
+let _allowReceiptDrop = false, _importAt = 0;
+function guardReceipts(base, mine) {
+  if (_allowReceiptDrop || !base || !mine || !Array.isArray(base.receipts)) return { state: mine, restored: [] };
+  const have = new Set((mine.receipts || []).map((r) => r && r.no));
+  const vset = _voidSetOf(mine.receiptVoids);
+  const restored = base.receipts.filter((r) => {
+    if (!r || !r.no || have.has(r.no)) return false;
+    const { year, seq } = _parseNo(r.no);
+    return !(vset[year] && vset[year].has(seq));
+  });
+  if (!restored.length) return { state: mine, restored };
+  const seq = { ...(mine.receiptSeq || {}) };
+  restored.forEach((r) => { const { year, seq: sq } = _parseNo(r.no); if (sq > (seq[year] || 0)) seq[year] = sq; });
+  return { state: { ...mine, receipts: [...(mine.receipts || []), ...restored], receiptSeq: seq }, restored };
+}
+function _notifyReceiptGuard(list) {
+  const nos = list.map((r) => r.no);
+  console.warn('[SB] 🛡️ กันใบเสร็จหาย — ใส่กลับก่อนเขียนคลาวด์: ' + nos.join(', '));
+  try { window.dispatchEvent(new CustomEvent('opd-receipt-guard', { detail: nos })); } catch (e) {}
+}
+if (typeof window !== 'undefined') window.__guardReceipts = guardReceipts;
+
+// ════════ เฝ้าระวัง: เคสชำระแล้วแต่ไม่มีใบเสร็จ (ย้อนหลัง 14 วัน) ════════
+// คิว done + paid>0 แต่ไม่มีใบเสร็จ OPD ของคิวนั้น = เงินเข้าแต่ใบหาย → ยอดรายรับต่ำกว่าจริง
+// match = รายการในประวัติรักษาของคิวนั้นรวมได้เท่ายอดที่เก็บ → ออกใบคืนได้อัตโนมัติ · ไม่เท่า = ให้คนตรวจเอง
+function findOrphanCases(queue, receipts, pets, today, days) {
+  const lo = _isoAddDays(today, -(days || 14));
+  const hasQ = new Set((receipts || []).filter((r) => (r.type || 'opd') === 'opd' && r.q).map((r) => String(r.q)));
+  const out = [];
+  (queue || []).forEach((x) => {
+    if (x.status !== 'done' || !(Number(x.paid) > 0) || !x.q || hasQ.has(String(x.q))) return;
+    if (!x.doneDate || x.doneDate < lo || x.doneDate > today) return;
+    const pet = (pets || []).find((p) => p.hn === x.hn);
+    const vs = (pet && pet.visits) || [];
+    const v = vs.find((vv) => String(vv.q || '') === String(x.q) && vv.date === x.doneDate) || vs.find((vv) => String(vv.q || '') === String(x.q));
+    const items = ((v && v.items) || []).map((c) => Array.isArray(c)
+      ? [c[0] || '', Number(c[1]) || 1, Number(c[2]) || 0, c[3] || null, c[4] || null]
+      : [String(c.name || ''), Number(c.qty) || 1, Number(c.price) || 0, c.stockId || null, c.origin || null]);
+    const sum = items.reduce((s, c) => s + c[1] * c[2], 0);
+    out.push({ q: x.q, hn: x.hn, date: x.doneDate, petName: x.petName || (pet && pet.name) || '-', ownerName: (pet && pet.owner && pet.owner.name) || '-',
+      svcType: x.type || null, paid: Number(x.paid), items, sum, match: items.length > 0 && sum === Number(x.paid) });
+  });
+  return out.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : String(a.q).localeCompare(String(b.q))));
+}
+if (typeof window !== 'undefined') window.__findOrphanCases = findOrphanCases;
+
+// ════════ สำรองอัตโนมัติบนคลาวด์ (แถวแยกในตาราง app_state — ไม่แตะแถว main) ════════
+// หมุนช่องเก็บ: รายวัน 14 ช่อง (bk_d0..13) + รายชั่วโมง 6 ช่อง (bk_h0..5) → เขียนทับช่องเก่าเอง ไม่ต้องลบ · ขนาดรวมคงที่
+const BK_DAILY = 14, BK_HOURLY = 6;
+function _localDayIndex(d) { return Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000); }
+function _localDateOf(iso) { const d = new Date(iso); if (isNaN(d)) return ''; return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
+
+// ════════ สำเนาในเครื่อง (IndexedDB) วันละ 1 ชุด เก็บ 7 วัน — เผื่อคลาวด์มีปัญหา ════════
+const LOCAL_BK_DB = 'opd-wangnoi-backups', LOCAL_BK_KEEP = 7;
+function _bkDb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') { reject(new Error('no indexedDB')); return; }
+    const rq = indexedDB.open(LOCAL_BK_DB, 1);
+    rq.onupgradeneeded = () => { rq.result.createObjectStore('snaps', { keyPath: 'date' }); };
+    rq.onsuccess = () => resolve(rq.result); rq.onerror = () => reject(rq.error);
+  });
+}
+async function localBackupList() {
+  const db = await _bkDb();
+  return new Promise((resolve, reject) => {
+    const out = []; const cur = db.transaction('snaps').objectStore('snaps').openCursor();
+    cur.onsuccess = () => { const c = cur.result; if (c) { const v = c.value; out.push({ date: v.date, at: v.at, receipts: v.receipts, pets: v.pets }); c.continue(); } else resolve(out.sort((a, b) => (a.date < b.date ? 1 : -1))); };
+    cur.onerror = () => reject(cur.error);
+  });
+}
+async function localBackupGet(date) {
+  const db = await _bkDb();
+  return new Promise((resolve, reject) => { const g = db.transaction('snaps').objectStore('snaps').get(date); g.onsuccess = () => resolve(g.result ? g.result.state : null); g.onerror = () => reject(g.error); });
+}
+async function localBackupSave(date, state) {
+  const db = await _bkDb();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction('snaps', 'readwrite');
+    tx.objectStore('snaps').put({ date, at: new Date().toISOString(), receipts: (state.receipts || []).length, pets: (state.pets || []).length, state });
+    tx.oncomplete = resolve; tx.onerror = () => reject(tx.error);
+  });
+  const all = await localBackupList();
+  const old = all.slice(LOCAL_BK_KEEP);
+  if (old.length) await new Promise((resolve) => { const tx = db.transaction('snaps', 'readwrite'); old.forEach((x) => tx.objectStore('snaps').delete(x.date)); tx.oncomplete = resolve; tx.onerror = resolve; });
+}
 
 function loadState() {
   try {
@@ -657,9 +749,12 @@ function App() {
       if (savingRef.current) { clearTimeout(sbSaveTimer); sbSaveTimer = setTimeout(() => setState((s) => ({ ...s })), 800); return; } // มีเซฟค้างอยู่ → เลื่อนไปก่อน
       savingRef.current = true;
       const mine = state, mineStr = stateStr;
+      const saveStartedAt = Date.now();
       const res = await cloudSave(supa, lastSyncedAt.current, baseRef.current || {}, mine);
       savingRef.current = false;
       if (!res.ok) { console.error('[SB] save error:', res.error && res.error.message); return; }
+      // กู้จากไฟล์สำรองขึ้นคลาวด์แล้ว → เปิดตัวกันใบเสร็จหายกลับ (เฉพาะรอบเซฟที่เริ่มหลังกดกู้ — รอบที่ค้างอยู่ก่อนหน้าไม่นับ)
+      if (_allowReceiptDrop && saveStartedAt > _importAt) _allowReceiptDrop = false;
       lastSyncedAt.current = res.ts;
       setBase(res.state);
       // ถ้ามีการ merge (ผลต่างจากที่เราเซฟไป) → เอาผล merge มาแสดง เพื่อไม่ให้ของเครื่องอื่นหาย
@@ -736,6 +831,57 @@ function App() {
     const onVis = () => { if (document.hidden) tryReload(); };
     document.addEventListener('visibilitychange', onVis);
     return () => { clearInterval(iv); document.removeEventListener('visibilitychange', onVis); ['pointerdown', 'keydown'].forEach((e) => window.removeEventListener(e, touch, true)); };
+  }, []);
+
+  // ตัวกันใบเสร็จหายทำงาน (ใส่ใบกลับก่อนเขียนคลาวด์) → บอกให้รู้ + จดไว้ในคอนโซล
+  useEffect(() => {
+    const fn = (e) => { const nos = (e && e.detail) || []; if (nos.length) pushToast(`🛡️ กันใบเสร็จหาย ${nos.length} ใบ — ใส่กลับให้แล้ว (${nos.slice(0, 3).join(', ')}${nos.length > 3 ? '…' : ''})`); };
+    window.addEventListener('opd-receipt-guard', fn);
+    return () => window.removeEventListener('opd-receipt-guard', fn);
+  }, []);
+
+  // สำรองอัตโนมัติ: ทุก 10 นาทีเช็คว่าช่องของวันนี้/ชั่วโมงนี้สำรองแล้วหรือยัง (เครื่องไหนเช็คก่อนเป็นคนสำรอง)
+  // สำรอง "ข้อมูลบนคลาวด์ล่าสุดที่เครื่องนี้รู้" (ฐาน) ไม่ใช่ของที่ยังไม่เซฟ · + สำเนาในเครื่องวันละชุด
+  const [bkStatus, setBkStatus] = useState(null);
+  useEffect(() => {
+    if (!supa) return;
+    let busy = false;
+    const run = async () => {
+      if (busy || !hydrated.current || savingRef.current) return;
+      const snap = baseRef.current;
+      if (!snap || !Array.isArray(snap.pets) || !snap.pets.length || !Array.isArray(snap.receipts)) return;   // ยังไม่ได้ข้อมูลจริง → ไม่สำรอง
+      busy = true;
+      const today = todayISO();
+      try { const list = await localBackupList(); if (!list.some((x) => x.date === today)) await localBackupSave(today, snap); }
+      catch (e) { console.warn('[BK] สำเนาในเครื่องไม่สำเร็จ:', e && e.message); }
+      try {
+        const now = new Date();
+        const dId = 'bk_d' + (_localDayIndex(now) % BK_DAILY);
+        const hId = 'bk_h' + (Math.floor(now.getTime() / 3600000) % BK_HOURLY);
+        const { data: rows, error } = await supa.from('app_state').select('id, updated_at').in('id', [dId, hId]);
+        if (error) throw error;
+        const ts = {}; (rows || []).forEach((r) => { ts[r.id] = r.updated_at; });
+        const hourStart = new Date(now); hourStart.setMinutes(0, 0, 0);
+        const jobs = [];
+        if (!ts[dId] || _localDateOf(ts[dId]) !== today) jobs.push([dId, 'daily']);
+        if (!ts[hId] || new Date(ts[hId]) < hourStart) jobs.push([hId, 'hourly']);
+        for (const [id, kind] of jobs) {
+          const at = new Date().toISOString();
+          const { error: e2 } = await supa.from('app_state').upsert({ id, updated_at: at,
+            data: { _backup: { at, date: today, kind, build: window.__BUILD || '', receipts: snap.receipts.length, pets: snap.pets.length }, state: snap } });
+          if (e2) throw e2;
+          console.log(`[BK] สำรองอัตโนมัติ (${kind}) → ${id} ✓`);
+        }
+        setBkStatus({ ok: true, at: new Date().toISOString() });
+      } catch (e) {
+        console.warn('[BK] สำรองอัตโนมัติบนคลาวด์ไม่สำเร็จ:', e && e.message);
+        setBkStatus({ ok: false, at: new Date().toISOString(), err: (e && e.message) || String(e) });
+      }
+      busy = false;
+    };
+    const t0 = setTimeout(run, 45000);
+    const iv = setInterval(run, 10 * 60000);
+    return () => { clearTimeout(t0); clearInterval(iv); };
   }, []);
 
   // Close nav on ESC
@@ -1354,6 +1500,37 @@ function App() {
     pushToast(`นำเข้าเพ็ทช้อป — เพิ่มใหม่ ${res.added}` + (res.merged ? ` · รวมของเดิม ${res.merged} (บวกจำนวน/ต้นทุนสูงสุด)` : '') + ' รายการ');
   };
 
+  /* ── เฝ้าระวังใบเสร็จหาย: เคสชำระแล้วแต่ไม่มีใบเสร็จ (14 วันล่าสุด) → แถบเตือน + ออกใบคืน ── */
+  const orphanCases = useMemo(() => findOrphanCases(queue, receipts, pets, todayISO()), [queue, receipts, pets]);
+  const [showOrphans, setShowOrphans] = useState(false);
+  const [orphanHideSig, setOrphanHideSig] = useState('');
+  const orphanSig = orphanCases.map((o) => o.q).join(',');
+  // ออกใบเสร็จคืนจากรายการในประวัติรักษา (ยอดต้องตรงกับที่เก็บเงิน) · ไม่ตัดสต็อก (ตัดไปแล้วตอนเก็บเงิน)
+  // เลขใบเสร็จใช้เลขใน pool ก่อน (เลขเรียงครบ ไม่เว้น) แล้วค่อยรันต่อ · วันที่ = วันที่เก็บเงินจริง · วิธีชำระ = เงินสด (แก้ได้ในหน้าสรุปรายรับ)
+  const restoreOrphans = (qs) => {
+    const want = new Set(qs);
+    const n = orphanCases.filter((o) => o.match && want.has(o.q)).length;
+    if (!n) return;
+    setState((s) => {
+      const list = findOrphanCases(s.queue, s.receipts, s.pets, todayISO()).filter((o) => o.match && want.has(o.q));
+      if (!list.length) return s;
+      const year = new Date().getFullYear();
+      const used = new Set((s.receipts || []).map((r) => r.no));
+      const pool = ((s.receiptVoids || {})[year] || []).map(Number).sort((a, b) => a - b);
+      let seq = Number((s.receiptSeq || {})[year] || 0);
+      const add = list.map((o) => {
+        let num = null;
+        while (pool.length && num == null) { const c = pool.shift(); if (!used.has(_fmtNo(year, c))) num = c; }
+        if (num == null) { do { seq += 1; } while (used.has(_fmtNo(year, seq))); num = seq; }
+        const no = _fmtNo(year, num); used.add(no);
+        return { no, date: o.date, type: 'opd', svcType: o.svcType, petName: o.petName, ownerName: o.ownerName, hn: o.hn, q: o.q,
+          items: o.items, method: 'เงินสด', total: o.paid, noVat: o.items.filter((c) => c[4] === 'shop').reduce((t, c) => t + c[1] * c[2], 0), restoredAt: todayISO() };
+      });
+      return { ...s, receipts: [...(s.receipts || []), ...add], receiptSeq: { ...(s.receiptSeq || {}), [year]: seq }, receiptVoids: { ...(s.receiptVoids || {}), [year]: pool } };
+    });
+    pushToast(`ออกใบเสร็จคืน ${n} ใบแล้ว — ใส่เป็นเงินสด (ถ้าลูกค้าโอน แก้ได้ในหน้าสรุปรายรับ)`);
+  };
+
   /* ── สำรอง / กู้ข้อมูลทั้งระบบ (JSON — ครบทุกอย่าง: สัตว์/ประวัติ/ใบเสร็จ/สต็อก/นัด) ── */
   const exportAllData = () => {
     try {
@@ -1370,6 +1547,7 @@ function App() {
   };
   // เขียนทับข้อมูลทั้งระบบด้วยไฟล์ที่กู้ (ยืนยันใน BackupModal แล้ว) — auto-save จะ sync ขึ้นคลาวด์เอง
   const applyImport = (data) => {
+    _allowReceiptDrop = true; _importAt = Date.now();   // ตั้งใจเขียนทับทั้งระบบ → ใบเสร็จที่ไม่มีในไฟล์สำรองหายได้ (ปิดตัวกันจนกว่าจะเซฟสำเร็จ)
     setState(data);
     try { localStorage.setItem(LS_KEY, JSON.stringify(data)); } catch (e) {}
     setShowBackup(false); setCaseCtx(null); setPayFor(null); setPage('dashboard');
@@ -1479,6 +1657,15 @@ function App() {
         </header>
 
         <main className="main-body" data-screen-label={titles[page]}>
+          {page === 'dashboard' && orphanCases.length > 0 && orphanHideSig !== orphanSig ? (
+            <div className="no-print" style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 12, padding: '10px 14px', borderRadius: 'var(--radius-sm)',
+              background: 'var(--blush-soft, #FBDED9)', border: '1.5px solid var(--blush-deep)', color: 'var(--blush-deep)' }}>
+              <b style={{ fontSize: 14 }}>⚠️ มี {orphanCases.length} เคสที่ชำระเงินแล้วแต่ไม่มีใบเสร็จ (รวม {fmtB(orphanCases.reduce((t, o) => t + o.paid, 0))})</b>
+              <span style={{ fontSize: 12.5, color: 'var(--ink-soft)' }}>ยอดรายรับจะต่ำกว่าจริงจนกว่าจะออกใบคืน</span>
+              <span style={{ flex: 1 }} />
+              <button className="btn btn-sm btn-primary" style={{ background: 'var(--blush-deep)', borderColor: 'var(--blush-deep)' }} onClick={() => setShowOrphans(true)}>ตรวจ / ออกใบเสร็จคืน</button>
+            </div>
+          ) : null}
           {page === 'dashboard' ?
           <Dashboard pets={pets} queue={queue} appointments={appointments} admitted={admitted} receipts={receipts}
           loading={!booted && (pets || []).length === 0}
@@ -1527,7 +1714,13 @@ function App() {
         <OwnerLockModal pinHash={ownerPinHash} isOwner={isOwner} onUnlock={unlockOwner} onLock={lockOwner} onSetPin={setOwnerPin} onClose={() => setShowOwnerLock(false)} />
       ) : null}
       {showBackup ? (
-        <BackupModal state={state} backupAt={backupAt} onClose={() => setShowBackup(false)} onExport={exportAllData} onImport={applyImport} />
+        <BackupModal state={state} backupAt={backupAt} bkStatus={bkStatus} onClose={() => setShowBackup(false)} onExport={exportAllData} onImport={applyImport} />
+      ) : null}
+      {showOrphans ? (
+        <OrphanReceiptsModal cases={orphanCases} onClose={() => setShowOrphans(false)}
+          onRestore={(qs) => { restoreOrphans(qs); }}
+          onOpenPet={(hn) => { setShowOrphans(false); openPet(hn); }}
+          onHide={() => { setOrphanHideSig(orphanSig); setShowOrphans(false); }} />
       ) : null}
 
       {toastRack}
@@ -1619,11 +1812,89 @@ function OwnerLockModal({ pinHash, isOwner, onUnlock, onLock, onSetPin, onClose 
   );
 }
 
+// ── เคสชำระแล้วแต่ไม่มีใบเสร็จ: ตรวจ + ออกใบคืน ──────────────────
+function OrphanReceiptsModal({ cases, onClose, onRestore, onOpenPet, onHide }) {
+  const ok = cases.filter((o) => o.match);
+  const bad = cases.filter((o) => !o.match);
+  return (
+    <Modal title="⚠️ เคสที่ชำระเงินแล้วแต่ไม่มีใบเสร็จ" onClose={onClose} footer={<>
+      {bad.length && !ok.length ? <button className="btn" onClick={onHide}>ซ่อนแถบเตือนไว้ก่อน</button> : null}
+      <button className="btn" onClick={onClose}>ปิด</button>
+      {ok.length ? <button className="btn btn-primary" onClick={() => { onRestore(ok.map((o) => o.q)); if (!bad.length) onClose(); }}>ออกใบเสร็จคืนทั้งหมด {ok.length} ใบ ({fmtB(ok.reduce((t, o) => t + o.paid, 0))})</button> : null}
+    </>}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ fontSize: 13, color: 'var(--ink-soft)', lineHeight: 1.55 }}>
+          เคสเหล่านี้ขึ้นว่า "ชำระแล้ว" และตัดสต็อกไปแล้ว แต่ไม่มีใบเสร็จในระบบ (ยอดรายรับทุกหน้าจึงขาดไป) — ออกใบคืนจากรายการในประวัติรักษา
+          <b> ไม่ตัดสต็อกซ้ำ</b> · ลงวันที่ตามวันที่เก็บเงินจริง · วิธีชำระใส่เป็น <b>เงินสด</b> (ถ้าลูกค้าโอน แก้ได้ในหน้าสรุปรายรับ)
+        </div>
+        {!cases.length ? <div style={{ padding: '14px', textAlign: 'center', fontWeight: 700, color: 'var(--mint-deep)', background: 'var(--mint-soft)', borderRadius: 'var(--radius-sm)' }}>✓ ทุกเคสมีใบเสร็จครบแล้ว</div> : null}
+        <div style={{ border: cases.length ? '1px solid var(--line)' : 'none', borderRadius: 'var(--radius-sm)', maxHeight: 380, overflowY: 'auto' }}>
+          {cases.map((o) => (
+            <div key={o.q} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 12px', borderBottom: '1px solid var(--line)', fontSize: 13.5, flexWrap: 'wrap' }}>
+              <span style={{ color: 'var(--ink-faint)', minWidth: 86 }}>{dateTH(o.date)} · {o.q}</span>
+              <b style={{ flex: 1, minWidth: 120 }}>{o.petName} <span style={{ fontWeight: 500, color: 'var(--ink-faint)' }}>· {o.ownerName}</span></b>
+              <b style={{ color: 'var(--mint-deep)' }}>{fmtB(o.paid)}</b>
+              {o.match ? (
+                <>
+                  <span className="chip chip-mint" style={{ fontSize: 11 }}>✓ รายการ {o.items.length} อย่าง ยอดตรง</span>
+                  <button className="btn btn-sm" onClick={() => onRestore([o.q])}>ออกใบคืน</button>
+                </>
+              ) : (
+                <>
+                  <span className="chip" style={{ fontSize: 11, color: 'var(--blush-deep)' }}>{o.items.length ? `ยอดในประวัติ ${fmtB(o.sum)} ไม่ตรง` : 'ไม่พบรายการในประวัติ'} — ตรวจเอง</span>
+                  <button className="btn btn-sm" onClick={() => onOpenPet(o.hn)}>เปิดประวัติ</button>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+// ── ดาวน์โหลด object เป็นไฟล์ .json ──
+function downloadJson(obj, name) {
+  const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+const _fmtStamp = (iso) => { const d = new Date(iso); return isNaN(d) ? '-' : d.toLocaleString('th-TH', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }); };
+
 // ── สำรอง / กู้ข้อมูลทั้งระบบ (JSON) ──────────────────────────
-function BackupModal({ state, onClose, onExport, onImport, backupAt }) {
+function BackupModal({ state, onClose, onExport, onImport, backupAt, bkStatus }) {
   const [pending, setPending] = useState(null); // ข้อมูลจากไฟล์ที่รอยืนยันเขียนทับ
   const [err, setErr] = useState('');
   const fileRef = useRef(null);
+  const [pendingFrom, setPendingFrom] = useState('');
+  // ชุดสำรองอัตโนมัติ: บนคลาวด์ (ดึงเฉพาะข้อมูลสรุป ไม่โหลดทั้งก้อน) + ในเครื่องนี้
+  const [cloudBk, setCloudBk] = useState(null);
+  const [localBk, setLocalBk] = useState(null);
+  const [bkBusy, setBkBusy] = useState('');
+  useEffect(() => {
+    if (supa) supa.from('app_state').select('id, updated_at, meta:data->_backup').like('id', 'bk_%').then(({ data, error }) => {
+      if (error) { setCloudBk({ err: error.message }); return; }
+      setCloudBk({ list: (data || []).filter((r) => r.meta && r.meta.at).sort((a, b) => (a.meta.at < b.meta.at ? 1 : -1)) });
+    });
+    localBackupList().then((l) => setLocalBk({ list: l })).catch((e) => setLocalBk({ err: e.message }));
+  }, []);
+  const loadCloud = async (id) => {
+    const { data, error } = await supa.from('app_state').select('data').eq('id', id).maybeSingle();
+    if (error || !data || !data.data || !data.data.state) throw new Error((error && error.message) || 'ไม่พบข้อมูลชุดนี้');
+    return data.data.state;
+  };
+  const takeSnap = async (key, label, loader, mode) => {
+    setBkBusy(key); setErr('');
+    try {
+      const d = await loader();
+      if (!d || !Array.isArray(d.pets) || !Array.isArray(d.queue) || !Array.isArray(d.stock)) throw new Error('ข้อมูลชุดนี้ไม่ครบ');
+      if (mode === 'download') downloadJson(d, `OPD-วังน้อย-สำรองอัตโนมัติ-${label.replace(/[^\w฀-๿-]+/g, '_')}.json`);
+      else { setPending(d); setPendingFrom(label); }
+    } catch (e) { setErr('โหลดชุดสำรองไม่สำเร็จ: ' + e.message); }
+    setBkBusy('');
+  };
 
   const counts = (d) => ({
     pets: (d.pets || []).length,
@@ -1645,7 +1916,7 @@ function BackupModal({ state, onClose, onExport, onImport, backupAt }) {
         if (!d || !Array.isArray(d.pets) || !Array.isArray(d.queue) || !Array.isArray(d.stock)) {
           setErr('ไฟล์นี้ไม่ใช่ไฟล์สำรองของระบบ (ไม่พบข้อมูลสัตว์/คิว/สต็อก)'); setPending(null); return;
         }
-        setErr(''); setPending(d);
+        setErr(''); setPending(d); setPendingFrom('ไฟล์ ' + f.name);
       } catch (ex) { setErr('อ่านไฟล์ไม่ได้ — ต้องเป็นไฟล์ .json ที่ส่งออกจากระบบนี้'); setPending(null); }
     };
     reader.readAsText(f);
@@ -1684,6 +1955,44 @@ function BackupModal({ state, onClose, onExport, onImport, backupAt }) {
           <button className="btn btn-primary" onClick={onExport}>📥 ดาวน์โหลดไฟล์สำรอง (.json)</button>
         </div>
 
+        {/* ── สำรองอัตโนมัติ ── */}
+        <div style={{ border: '1.5px solid var(--line)', borderRadius: 'var(--radius)', padding: '14px 16px' }}>
+          <div style={{ fontWeight: 800, marginBottom: 4 }}>☁️ สำรองอัตโนมัติ</div>
+          <div style={{ fontSize: 12.5, color: 'var(--ink-faint)', marginBottom: 8, lineHeight: 1.5 }}>
+            ระบบสำรองให้เองระหว่างเปิดเว็บ — บนคลาวด์ทุกชั่วโมง (เก็บ 6 ชั่วโมงล่าสุด) + รายวัน (เก็บ 14 วัน) · และสำเนาในเครื่องนี้วันละชุด (เก็บ 7 วัน)
+          </div>
+          {bkStatus ? (
+            <div style={{ fontSize: 12.5, marginBottom: 8, fontWeight: 700, color: bkStatus.ok ? 'var(--mint-deep)' : 'var(--blush-deep)' }}>
+              {bkStatus.ok ? `✓ เช็ค/สำรองบนคลาวด์ล่าสุด ${_fmtStamp(bkStatus.at)}` : `⚠️ สำรองบนคลาวด์ไม่สำเร็จ (${_fmtStamp(bkStatus.at)}): ${bkStatus.err}`}
+            </div>
+          ) : null}
+          {(() => {
+            const rows = [
+              ...((cloudBk && cloudBk.list) || []).map((r) => ({ key: 'c:' + r.id, where: '☁️ คลาวด์', kind: r.meta.kind === 'daily' ? 'รายวัน' : 'รายชั่วโมง', at: r.meta.at, receipts: r.meta.receipts, load: () => loadCloud(r.id) })),
+              ...((localBk && localBk.list) || []).map((r) => ({ key: 'l:' + r.date, where: '💻 เครื่องนี้', kind: 'รายวัน', at: r.at, receipts: r.receipts, load: () => localBackupGet(r.date) })),
+            ].sort((a, b) => (a.at < b.at ? 1 : -1));
+            if (!cloudBk || !localBk) return <div style={{ fontSize: 13, color: 'var(--ink-faint)' }}>กำลังโหลดรายการ…</div>;
+            return (
+              <>
+                {cloudBk.err ? <div style={{ fontSize: 12.5, color: 'var(--blush-deep)', marginBottom: 6 }}>โหลดรายการบนคลาวด์ไม่ได้: {cloudBk.err}</div> : null}
+                {!rows.length ? <div style={{ fontSize: 13, color: 'var(--ink-faint)' }}>ยังไม่มีชุดสำรองอัตโนมัติ — ระบบจะเริ่มสำรองภายในไม่กี่นาทีหลังเปิดเว็บ</div> : (
+                  <div style={{ maxHeight: 220, overflowY: 'auto', border: '1px solid var(--line)', borderRadius: 'var(--radius-sm)' }}>
+                    {rows.map((r) => (
+                      <div key={r.key} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', borderBottom: '1px solid var(--line)', fontSize: 13, flexWrap: 'wrap' }}>
+                        <span style={{ minWidth: 92 }}>{r.where}</span>
+                        <b style={{ minWidth: 110 }}>{_fmtStamp(r.at)}</b>
+                        <span style={{ color: 'var(--ink-faint)', flex: 1 }}>{r.kind} · ใบเสร็จ {r.receipts != null ? Number(r.receipts).toLocaleString() : '-'} ใบ</span>
+                        <button className="btn btn-sm" disabled={!!bkBusy} onClick={() => takeSnap(r.key, `${r.where.replace(/^\S+\s/, '')}-${_localDateOf(r.at)}-${new Date(r.at).getHours()}h`, r.load, 'download')}>{bkBusy === r.key ? '…' : '📥 ดาวน์โหลด'}</button>
+                        <button className="btn btn-sm" disabled={!!bkBusy} style={{ color: 'var(--blush-deep)' }} onClick={() => takeSnap(r.key, `${r.where} ${_fmtStamp(r.at)}`, r.load, 'restore')}>กู้คืน…</button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            );
+          })()}
+        </div>
+
         {/* ── นำเข้า / กู้คืน ── */}
         <div style={{ border: '1.5px solid var(--blush-deep)', borderRadius: 'var(--radius)', padding: '14px 16px', background: 'var(--blush-soft, #FBDED9)' }}>
           <div style={{ fontWeight: 800, marginBottom: 4, color: 'var(--blush-deep)' }}>📂 นำเข้า / กู้คืนข้อมูล</div>
@@ -1697,16 +2006,17 @@ function BackupModal({ state, onClose, onExport, onImport, backupAt }) {
           {err ? <div style={{ color: 'var(--blush-deep)', fontSize: 13, marginTop: 8, fontWeight: 600 }}>{err}</div> : null}
 
           {pending ? (() => { const n = counts(pending); return (
-            <div style={{ marginTop: 12, background: '#fff', borderRadius: 'var(--radius-sm)', padding: '12px 14px' }}>
-              <div style={{ fontWeight: 700, marginBottom: 6 }}>ข้อมูลในไฟล์ที่จะกู้คืน:</div>
+            <div ref={(el) => { if (el && el.dataset.scrolled !== pendingFrom) { el.dataset.scrolled = pendingFrom; el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } }}
+              style={{ marginTop: 12, background: '#fff', borderRadius: 'var(--radius-sm)', padding: '12px 14px' }}>
+              <div style={{ fontWeight: 700, marginBottom: 6 }}>ข้อมูลที่จะกู้คืน{pendingFrom ? ` (${pendingFrom})` : ''}:</div>
               <Row label="สัตว์เลี้ยง" n={n.pets} />
               <Row label="ประวัติการรักษา" n={n.visits} />
-              <Row label="ใบเสร็จ" n={n.receipts} />
+              <Row label="ใบเสร็จ" n={`${n.receipts} (ตอนนี้ ${cur.receipts})`} />
               <Row label="นัดหมาย" n={n.appts} />
               <Row label="รายการสต็อก" n={n.stock} />
               <button className="btn btn-primary" style={{ width: '100%', marginTop: 12, background: 'var(--blush-deep)', borderColor: 'var(--blush-deep)' }}
                 onClick={() => onImport(pending)}>
-                ⚠️ ยืนยันเขียนทับข้อมูลทั้งหมดด้วยไฟล์นี้
+                ⚠️ ยืนยันเขียนทับข้อมูลทั้งหมดด้วยชุดนี้
               </button>
             </div>
           ); })() : null}
