@@ -531,7 +531,7 @@ function ApptSmsStatus({ a, past, style, onToggle }) {
 // มาตามนัด = มาตรงวัน หรือมาก่อนนัด · มาช้า = 1–7 วัน · ไม่มา = ไม่มา/เกิน 7 วัน
 function apptOutcome(a) {
   if (!a) return null;
-  if (a.status === 'cancelled') return { key: 'cancelled', label: 'ยกเลิก', cls: '' };
+  if (a.status === 'cancelled') return { key: 'cancelled', label: a.cancelReason ? `🚫 ยกเลิก · ${a.cancelReason}` : 'ยกเลิก', cls: '' };
   if (a.status === 'missed') return { key: 'missed', label: '✕ ไม่มาตามนัด', cls: 'chip-blush' };
   if (a.status === 'done') {
     if (a.attend === 'late') return { key: 'late', label: `⏱ มาช้า ${a.offsetDays || ''} วัน`.replace('  ', ' '), cls: 'chip-butter' };
@@ -888,6 +888,7 @@ function ApptCard({ appt, onUpdate, onEdit, onOpenPet, onSendSms, onDelete }) {
   // นัดที่ปิดแล้ว (เลยวันนัด) = จบ ไม่ตามต่อ → ซ่อนปุ่มที่ใช้ตามลูกค้า
   // สัตว์ที่เสียชีวิตแล้วก็เช่นกัน — ห้ามส่ง SMS เตือนนัดไปหาเจ้าของอีก
   const closed = appt.status === 'done' || appt.status === 'missed' || appt.status === 'cancelled' || !!appt.deceased;
+  const [cancelling, setCancelling] = useState(false);
   return (
     <div className="appt-card" style={{ borderLeft: `4px solid ${APPT_COLORS[appt.type] || 'var(--line)'}` }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
@@ -903,7 +904,7 @@ function ApptCard({ appt, onUpdate, onEdit, onOpenPet, onSendSms, onDelete }) {
           {appt.time ? <span style={{ fontWeight: 800, fontSize: 16, fontVariantNumeric: 'tabular-nums' }}>{appt.time}</span> : null}
           {(() => { const o = apptOutcome(appt); return o ? <span className={`chip ${o.cls}`} style={{ fontSize: 11 }}>{o.label}</span>
             : <span className={`chip ${statusCls[appt.status] || ''}`} style={{ fontSize: 11 }}>{statusLabel[appt.status] || 'นัด'}</span>; })()}
-          {_callState(appt) ? <span className={'chip' + (_callState(appt) === 'noanswer' ? ' chip-blush' : '')} style={{ fontSize: 10.5, ...(_callState(appt) === 'noanswer' ? {} : { color: 'var(--ink-faint)' }) }}
+          {_callState(appt) && appt.status !== 'cancelled' ? <span className={'chip' + (_callState(appt) === 'noanswer' ? ' chip-blush' : '')} style={{ fontSize: 10.5, ...(_callState(appt) === 'noanswer' ? {} : { color: 'var(--ink-faint)' }) }}
             title={(appt.callLog || []).map((c) => `${c.at} ${c.result}`).join('\n') || `โทรแล้ว ${appt.calledAt}`}>{CALL_TXT[_callState(appt)]}{_callState(appt) === 'noanswer' ? ' · โทรใหม่' : ''}</span> : null}
         </div>
       </div>
@@ -938,10 +939,20 @@ function ApptCard({ appt, onUpdate, onEdit, onOpenPet, onSendSms, onDelete }) {
           )
         ) : null}
         {!closed ? <button className="btn btn-sm" onClick={onEdit}><Icon name="edit" size={14} /> แก้ไข</button> : null}
-        {!closed ? <button className="btn btn-sm" style={{ color: 'var(--blush-deep)' }} onClick={() => onUpdate({ ...appt, status: 'cancelled' })}>ยกเลิกนัด</button> : null}
+        {!closed ? <button className="btn btn-sm" style={{ color: 'var(--blush-deep)' }} onClick={() => setCancelling((v) => !v)}>🚫 ยกเลิกนัด</button> : null}
+        {/* กดยกเลิกผิด / ลูกค้ากลับมานัดเดิม → คืนนัด (กลับเป็นนัดปกติ · SMS เตือนกลับมาทำงาน) */}
+        {appt.status === 'cancelled' && !appt.deceased ? (
+          <button className="btn btn-sm" style={{ color: 'var(--mint-deep)', borderColor: 'var(--mint-deep)' }}
+            title={appt.cancelledAt ? `ยกเลิกเมื่อ ${appt.cancelledAt}` : ''} onClick={() => onUpdate(apptRestorePatch(appt))}>↩ คืนนัด</button>
+        ) : null}
         {/* ลบถาวร (เผื่อทำนัดผิด) — ลบตาม id หายทั้งนัดหมาย+OPD */}
         {onDelete ? <button className="btn btn-sm" style={{ color: 'var(--blush-deep)', borderColor: 'var(--blush-deep)' }} onClick={() => { if (window.confirm(`ลบนัด ${appt.petName} (${appt.date})?\nนัดนี้จะหายถาวรทั้งในนัดหมายและ OPD`)) onDelete(appt.id); }}>🗑 ลบ</button> : null}
       </div>
+      {cancelling && !closed ? (
+        <div className="call-menu" style={{ marginTop: 8 }}>
+          <ApptCancelForm a={appt} hint="ไม่ส่ง SMS เตือน · ไม่นับในสถิติมา/ไม่มาตามนัด · กดคืนนัดได้ภายหลัง" onBack={() => setCancelling(false)} onConfirm={(reason) => { onUpdate(apptCancelPatch(appt, reason)); setCancelling(false); }} />
+        </div>
+      ) : null}
     </div>
   );
 }

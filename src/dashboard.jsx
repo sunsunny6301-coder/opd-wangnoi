@@ -394,14 +394,50 @@ const CALL_LABEL = {
   rescheduled: { text: '📅 เลื่อนแล้ว', cls: 'is-moved' },
   noanswer: { text: '📵 ไม่รับ · โทรใหม่', cls: 'is-retry' },
 };
-function ApptCallControl({ a, onUpdate, todayStr }) {
+// ── ยกเลิกนัด (ลูกค้าไม่มาแล้ว/ไปทำที่อื่น) — ใช้ทั้งแผงนัดหน้าหลักและหน้านัดหมาย ──
+// status 'cancelled' = ไม่ส่ง SMS เตือน · ไม่นับในสถิติมา/ไม่มาตามนัด · ยังเห็นในหน้านัดหมาย (คืนนัดได้)
+const APPT_CANCEL_REASONS = ['ไม่มาแล้ว / ไม่ต้องการแล้ว', 'ไปทำที่คลินิกอื่นแล้ว'];
+function apptCancelPatch(a, reason) {
+  const at = `${todayISO()} ${typeof timeNow !== 'undefined' ? timeNow() : ''}`.trim();
+  return { ...a, status: 'cancelled', cancelReason: reason, cancelledAt: at, callLog: [...(a.callLog || []), { at, result: 'cancelled', reason }] };
+}
+function apptRestorePatch(a) {
+  const at = `${todayISO()} ${typeof timeNow !== 'undefined' ? timeNow() : ''}`.trim();
+  return { ...a, status: 'scheduled', cancelReason: null, cancelledAt: null, callLog: [...(a.callLog || []), { at, result: 'restored' }] };
+}
+const CALL_LOG_TXT = (c) => c.result === 'confirmed' ? 'ยืนยัน' : c.result === 'rescheduled' ? `เลื่อน ${c.from || ''}→${c.to || ''}`
+  : c.result === 'noanswer' ? 'ไม่รับสาย' : c.result === 'cancelled' ? `ยกเลิกนัด (${c.reason || '-'})` : c.result === 'restored' ? 'คืนนัด' : 'ล้างสถานะ';
+function ApptCancelForm({ a, onConfirm, onBack, hint }) {
+  const [pick, setPick] = useState('');
+  const [other, setOther] = useState('');
+  const reason = pick === 'other' ? other.trim() : pick;
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+      <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--blush-deep)' }}>ยกเลิกนัด {a.petName} — เหตุผล</div>
+      {APPT_CANCEL_REASONS.map((r) => (
+        <button key={r} className={'btn btn-sm call-opt' + (pick === r ? ' retry' : '')} style={pick === r ? { background: 'var(--blush-soft)', borderColor: 'var(--blush-deep)' } : {}} onClick={() => setPick(r)}>{pick === r ? '● ' : '○ '}{r}</button>
+      ))}
+      <button className={'btn btn-sm call-opt' + (pick === 'other' ? ' retry' : '')} style={pick === 'other' ? { background: 'var(--blush-soft)', borderColor: 'var(--blush-deep)' } : {}} onClick={() => setPick('other')}>{pick === 'other' ? '● ' : '○ '}อื่นๆ</button>
+      {pick === 'other' ? <input className="input" autoFocus style={{ padding: '4px 8px', fontSize: 13 }} placeholder="พิมพ์เหตุผล…" value={other} onChange={(e) => setOther(e.target.value)} /> : null}
+      <div style={{ display: 'flex', gap: 5 }}>
+        <button className="btn btn-sm" disabled={!reason} style={{ flex: 1, fontSize: 12, fontWeight: 700, color: '#fff', background: reason ? 'var(--blush-deep)' : 'var(--ink-faint)', borderColor: 'transparent' }}
+          onClick={() => reason && onConfirm(reason)}>ยืนยันยกเลิกนัด</button>
+        <button className="btn btn-sm" style={{ fontSize: 12 }} onClick={onBack}>ย้อนกลับ</button>
+      </div>
+      <div style={{ fontSize: 11, color: 'var(--ink-faint)' }}>{hint || 'นัดจะหายจากแผงนี้และไม่ส่ง SMS เตือน · คืนนัดได้ที่หน้านัดหมาย'}</div>
+    </div>
+  );
+}
+
+function ApptCallControl({ a, onUpdate, todayStr, onCancelled }) {
   const [open, setOpen] = useState(false);
   const [moving, setMoving] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [newDate, setNewDate] = useState('');
   const [err, setErr] = useState('');
   const st = apptCallState(a);
   const stamp = () => `${todayISO()} ${typeof timeNow !== 'undefined' ? timeNow() : ''}`.trim();
-  const close = () => { setOpen(false); setMoving(false); setErr(''); };
+  const close = () => { setOpen(false); setMoving(false); setCancelling(false); setErr(''); };
   const record = (result, patch) => {
     const at = stamp();
     const entry = { at, result, ...(patch && patch.date && patch.date !== a.date ? { from: a.date, to: patch.date } : {}) };
@@ -426,16 +462,20 @@ function ApptCallControl({ a, onUpdate, todayStr }) {
   return (
     <>
       <button className={'btn btn-sm appt-call' + (lab ? ' ' + lab.cls : '')} style={{ flexShrink: 0, fontSize: 11.5 }}
-        title={a.callLog && a.callLog.length ? a.callLog.map((c) => `${c.at} · ${c.result === 'confirmed' ? 'ยืนยัน' : c.result === 'rescheduled' ? `เลื่อน ${c.from || ''}→${c.to || ''}` : c.result === 'noanswer' ? 'ไม่รับสาย' : 'ล้างสถานะ'}`).join('\n') : 'กดเพื่อบันทึกผลการโทร'}
-        onClick={() => { setOpen((v) => !v); setMoving(false); setErr(''); }}>
+        title={a.callLog && a.callLog.length ? a.callLog.map((c) => `${c.at} · ${CALL_LOG_TXT(c)}`).join('\n') : 'กดเพื่อบันทึกผลการโทร'}
+        onClick={() => { setOpen((v) => !v); setMoving(false); setCancelling(false); setErr(''); }}>
         {lab ? (st === 'noanswer' && nTry > 1 ? `📵 ไม่รับ ×${nTry} · โทรใหม่` : lab.text) : '☐ โทร'}
       </button>
       {open ? (
         <div className="call-menu" onClick={(e) => e.stopPropagation()}>
-          {!moving ? (<>
+          {cancelling ? (
+            <ApptCancelForm a={a} onBack={() => setCancelling(false)}
+              onConfirm={(reason) => { onUpdate(apptCancelPatch(a, reason)); close(); onCancelled && onCancelled(a, reason); }} />
+          ) : !moving ? (<>
             <button className="btn btn-sm call-opt ok" onClick={() => record('confirmed')}>✅ ยืนยันมาตามนัด</button>
             <button className="btn btn-sm call-opt moved" onClick={() => { setMoving(true); setNewDate(''); }}>📅 เลื่อนนัด</button>
             <button className="btn btn-sm call-opt retry" onClick={() => record('noanswer')}>📵 ไม่รับสาย{nTry ? ` (ครั้งที่ ${nTry + 1})` : ''}</button>
+            <button className="btn btn-sm call-opt" style={{ color: 'var(--ink-soft)' }} onClick={() => setCancelling(true)}>🚫 ยกเลิกนัด (ไม่มาแล้ว)</button>
             {st ? <button className="btn btn-sm" style={{ fontSize: 11, color: 'var(--ink-faint)' }}
               onClick={() => { onUpdate({ ...a, callResult: null, calledAt: null, callLog: [...(a.callLog || []), { at: stamp(), result: 'cleared' }] }); close(); }}>ล้างสถานะ</button> : null}
           </>) : (<>
@@ -1193,7 +1233,8 @@ function Dashboard({ pets, queue, appointments, admitted, receipts = [], loading
                   <div style={{ display: 'flex', gap: 5, marginTop: 6, flexWrap: 'wrap' }}>
                     {/* ติ๊ก "โทรแล้ว" — เช็คลิสต์ของเวชระเบียน (ไม่ใช้วัดผล · ผลวัดจากการมาจริง) */}
                     {!closed && onUpdateAppointment ? (
-                      <ApptCallControl a={a} onUpdate={onUpdateAppointment} todayStr={todayStr} />
+                      <ApptCallControl a={a} onUpdate={onUpdateAppointment} todayStr={todayStr}
+                        onCancelled={(x, reason) => pushToast && pushToast(`ยกเลิกนัด ${x.petName} แล้ว (${reason}) — ไม่ส่ง SMS เตือน · คืนนัดได้ที่หน้านัดหมาย`)} />
                     ) : apptCallState(a) ? <span className="chip" style={{ fontSize: 10.5, color: 'var(--ink-faint)', alignSelf: 'center' }}>{CALL_LABEL[apptCallState(a)].text.replace(' · โทรใหม่', '')}</span> : null}
                     {!closed && typeof SmsComposerModal !== 'undefined' ? (
                       <button className="btn btn-sm" style={{ flex: 1, fontSize: 11.5,
