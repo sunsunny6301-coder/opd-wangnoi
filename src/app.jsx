@@ -128,6 +128,10 @@ function mergeReceipts(base, mine, theirs, voids, seqIn) {
     const m = mi[no], t = ti[no], b = bi[no];
     if (m && t) {
       if (_rcptNatKey(m) === _rcptNatKey(t)) kept.push((b && JSON.stringify(m) === JSON.stringify(b)) ? t : m); // ใบเดียวกัน → 3-way
+      // เลขเดียวกันแต่คนละเคส และฝ่ายหนึ่งยังเหมือนฐาน = อีกฝ่ายยกเลิกแล้วใช้เลขซ้ำ (หรือแก้วันที่ในใบ) → เอาฝ่ายที่เปลี่ยน
+      // ไม่งั้นใบที่ยกเลิกไปแล้วจะฟื้นกลับมาเป็นบิลซ้ำเลขใหม่
+      else if (b && _rcptNatKey(b) === _rcptNatKey(t)) kept.push(m);
+      else if (b && _rcptNatKey(b) === _rcptNatKey(m)) kept.push(t);
       else { kept.push(m); collisions.push(t); }                                                                // เลขซ้ำคนละเคส
     } else {                                    // มีข้างเดียว: ยกเลิกจริง(อยู่ใน void)→ตัด · ไม่งั้นเก็บ (กันหลุด)
       // ใบที่ไม่อยู่ในฐาน = เพิ่งออกใหม่ (อาจหยิบเลขจาก pool มาใช้) → เก็บเสมอ ห้ามตัดเพราะเลขยังค้างใน pool ของอีกเครื่อง
@@ -254,17 +258,19 @@ if (typeof window !== 'undefined') window.__mergeState = mergeState;
 // เขียนทับได้เฉพาะเมื่อ updated_at บนคลาวด์ยังตรงกับที่เรารู้ (expectedTs) — ถ้ามีเครื่องอื่นเขียนแซง
 // (0 แถวถูกอัปเดต) → ดึงของเขามา merge กับของเรา แล้วลองเขียนใหม่ (retry) จนสำเร็จ → ไม่มีใครโดนทับ
 // คืน { ok, state (ผลสุดท้ายที่อยู่บนคลาวด์), ts (updated_at รูปแบบ canonical จากคลาวด์) }
+function _withTimeout(p, ms) { return new Promise((resolve, reject) => { const t = setTimeout(() => reject(new Error('หมดเวลาเชื่อมต่อ')), ms); Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); }); }); }
 async function cloudSave(client, expectedTs, baseState, myState, depth) {
   depth = depth || 0;
   // ด่านสุดท้ายก่อนเขียน: ใบเสร็จที่มีบนคลาวด์ (ฐาน) ต้องไม่หายไปเฉยๆ — หายได้เฉพาะที่ยกเลิกจริง (เลขอยู่ใน pool)
   const g = guardReceipts(baseState, myState);
   if (g.restored.length) { myState = g.state; _notifyReceiptGuard(g.restored); }
   const ts = new Date().toISOString();
-  let q = client.from('app_state').update({ data: myState, updated_at: ts }).eq('id', 'main');
-  if (expectedTs) q = q.eq('updated_at', expectedTs);
-  const { data: rows, error } = await q.select('updated_at');
-  if (error) return { ok: false, error };
-  if (rows && rows.length >= 1) return { ok: true, state: myState, ts: rows[0].updated_at || ts };
+  // ไม่รู้เวอร์ชันบนคลาวด์ (expectedTs ว่าง) → ห้ามเขียนทับแบบไม่ล็อก · ข้ามไปดึงของจริงมา merge ก่อน
+  if (expectedTs) {
+    const { data: rows, error } = await client.from('app_state').update({ data: myState, updated_at: ts }).eq('id', 'main').eq('updated_at', expectedTs).select('updated_at');
+    if (error) return { ok: false, error };
+    if (rows && rows.length >= 1) return { ok: true, state: myState, ts: rows[0].updated_at || ts };
+  }
   // 0 แถว → คลาวด์ไม่มีแถว (เขียนครั้งแรก) หรือมีเครื่องอื่นเขียนแซง
   const { data: cur, error: e1 } = await client.from('app_state').select('data, updated_at').eq('id', 'main').maybeSingle();
   if (e1) return { ok: false, error: e1 };
@@ -344,6 +350,29 @@ function _bkDb() {
     rq.onsuccess = () => resolve(rq.result); rq.onerror = () => reject(rq.error);
   });
 }
+// ════════ งานที่ยังไม่ขึ้นคลาวด์ (กันหายตอนรีเฟรช/ปิดแท็บ/เน็ตหลุด) ════════
+// เก็บ { base, state } ไว้ในเครื่องระหว่างที่ยังเซฟไม่สำเร็จ → เปิดเว็บรอบหน้า merge ต่อกับคลาวด์ให้เอง
+// owner = แท็บที่เขียน: ลบได้เฉพาะของแท็บตัวเอง (แท็บอื่นเซฟเสร็จ ห้ามลบงานค้างของเรา)
+const PENDING_DB = 'opd-wangnoi-pending', PENDING_MAX_MS = 7 * 86400000;
+const TAB_ID = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+let _pendingDb = null;
+function _openPending() {
+  if (!_pendingDb) _pendingDb = new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') { reject(new Error('no indexedDB')); return; }
+    const rq = indexedDB.open(PENDING_DB, 1);
+    rq.onupgradeneeded = () => { rq.result.createObjectStore('p', { keyPath: 'owner' }); };
+    rq.onsuccess = () => resolve(rq.result); rq.onerror = () => { _pendingDb = null; reject(rq.error); };
+  });
+  return _pendingDb;
+}
+async function _pendingTx(fn) {
+  const db = await _openPending();
+  return new Promise((resolve, reject) => { const tx = db.transaction('p', 'readwrite'); const rq = fn(tx.objectStore('p')); tx.oncomplete = () => resolve(rq && rq.result); tx.onerror = tx.onabort = () => reject(tx.error); });
+}
+const pendingSave = (base, state) => _pendingTx((st) => st.put({ owner: TAB_ID, at: Date.now(), base, state })).catch((e) => console.warn('[SB] เก็บงานค้างในเครื่องไม่ได้:', e && e.message));
+const pendingClear = (owner) => _pendingTx((st) => st.delete(owner || TAB_ID)).catch(() => {});
+const pendingList = () => _pendingTx((st) => st.getAll()).then((l) => (l || []).filter((x) => x && x.base && x.state && x.state.pets).sort((a, b) => a.at - b.at)).catch(() => []);
+
 async function localBackupList() {
   const db = await _bkDb();
   return new Promise((resolve, reject) => {
@@ -701,81 +730,147 @@ function App() {
 
   // กันเขียนทับข้อมูลคลาวด์: ห้าม save ขึ้น Supabase จนกว่าจะโหลดข้อมูลจากคลาวด์เสร็จก่อน
   const hydrated = useRef(false);
-  // เครื่องนี้เคยมีข้อมูลจริงในเครื่องไหม (ไม่ใช่ข้อมูลตัวอย่าง seed)
-  const hadLocal = useRef(!!localStorage.getItem(LS_KEY));
   // เวลาอัปเดตล่าสุดที่เครื่องนี้รับรู้/เขียนเอง — ใช้เทียบว่ามีเครื่องอื่นแก้มาใหม่ไหม
   const lastSyncedAt = useRef(null);
   // "ฐาน" = สถานะที่ sync ตรงกับคลาวด์ล่าสุด — ใช้ทำ 3-way merge เวลาชนกัน (กันข้อมูลหาย)
   const baseRef = useRef(null);
   const baseStrRef = useRef(null);   // เก็บ JSON ของฐานไว้ เทียบเร็ว ไม่ต้อง stringify ซ้ำทุกครั้ง
   const savingRef = useRef(false);   // กันเซฟซ้อนกันเอง
+  const saveGen = useRef(0);         // +1 ทุกครั้งที่เริ่มเซฟ — ใช้ทิ้งข้อมูลที่ดึงมาก่อนเซฟรอบนั้น
   const setBase = (obj) => { baseRef.current = obj; try { baseStrRef.current = JSON.stringify(obj); } catch (e) { baseStrRef.current = null; } };
 
-  // sync Supabase → local on first load
+  // state ล่าสุดที่แสดงอยู่ (อ่านจาก timer/callback ได้ ไม่ติด closure เก่า)
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const bootRef = useRef(state);     // state ตอนเปิดหน้า ก่อนโหลดคลาวด์ — ใช้หาว่าผู้ใช้แก้อะไรไประหว่างรอโหลด
+  // setState แบบให้แสดงผลเสร็จทันที → stateRef/ฐาน/เวอร์ชัน ตรงกันเสมอ ไม่มีจังหวะที่ timer เซฟหยิบ state เก่าไปเขียน
+  const commit = (fn) => { try { ReactDOM.flushSync(() => setState(fn)); } catch (e) { setState(fn); } };
+  // สถานะบันทึกที่โชว์มุมขวาบน: ok · saving · error (ยังไม่ขึ้นคลาวด์ กำลังลองใหม่)
+  const [syncState, setSyncState] = useState('ok');
+
+  // sync Supabase → local on first load (โหลดไม่ได้ → ลองใหม่เรื่อยๆ · ห้ามเซฟขึ้นคลาวด์จนกว่าจะโหลดสำเร็จ
+  // ไม่งั้นข้อมูลเก่าในเครื่องจะไปทับของจริงบนคลาวด์)
   useEffect(() => {
     if (!supa) { console.warn('[SB] supabase client not available'); hydrated.current = true; setBooted(true); return; }
-    console.log('[SB] loading from Supabase...');
-    supa.from('app_state').select('data, updated_at').eq('id', 'main').maybeSingle().then(({ data, error }) => {
+    let stop = false, retry = null;
+    const load = async () => {
+      let data = null, error = null;
+      try { ({ data, error } = await _withTimeout(supa.from('app_state').select('data, updated_at').eq('id', 'main').maybeSingle(), 60000)); } catch (e) { error = e; }
+      if (stop) return;
       if (error) {
         console.warn('[SB] load error:', error.message);
-        // โหลดไม่ได้: ถ้าเครื่องนี้มีข้อมูลจริงอยู่แล้ว → save ได้ (กันงานค้าง)
-        // แต่ถ้าเป็นเครื่องใหม่ (มีแต่ seed) → ห้าม save เพื่อไม่ให้ทับข้อมูลจริงบนคลาวด์
-        if (hadLocal.current) hydrated.current = true;
-        setBooted(true);
+        setSyncState('error'); setBooted(true);
+        retry = setTimeout(load, 5000);
         return;
       }
       if (data?.data?.pets && data?.data?.queue) {
         console.log('[SB] loaded state from Supabase ✓');
-        // ซ่อมตอนเปิดแอป: (1) คิวที่ออกใบเสร็จแล้วแต่ยังไม่ปิด (2) ใบเสร็จเลขซ้ำ/void ทับเลขที่ใช้อยู่
-        const healed = healQueue(data.data.queue, data.data.receipts);
-        const hr = healReceipts(data.data.receipts, data.data.receiptSeq, data.data.receiptVoids);
-        const ha = healAppointments(data.data.appointments, data.data.pets, todayISO(), data.data.admitted);
-        let loaded = data.data;
-        if (healed !== data.data.queue || hr.changed || ha !== data.data.appointments) {
-          loaded = { ...data.data, queue: healed, receipts: hr.receipts, receiptSeq: hr.seq, receiptVoids: hr.voids, appointments: ha };
-          if (healed !== data.data.queue) console.log('[SB] ซ่อมคิวที่ออกใบเสร็จแล้วแต่ยังไม่ปิด ✓');
-          if (hr.changed) console.log('[SB] ซ่อมใบเสร็จเลขซ้ำ/void ✓');
-          if (ha !== data.data.appointments) console.log('[SB] ปิดนัดที่เลยวันแล้วอัตโนมัติ ✓');
+        // งานที่ค้างจากรอบก่อน (รีเฟรช/ปิดไปก่อนเซฟเสร็จ) → merge ต่อเข้ากับคลาวด์
+        let src = data.data;
+        const left = (await pendingList()).filter((p) => p.owner !== TAB_ID);
+        for (const p of left) {
+          if (Date.now() - p.at < PENDING_MAX_MS) {
+            try { src = mergeState(p.base, p.state, src); console.log('[SB] กู้งานที่ยังไม่ได้บันทึกจากรอบก่อน ✓'); } catch (e) { console.warn('[SB] กู้งานค้างไม่ได้:', e.message); }
+          }
         }
-        setState(loaded);
-        try { localStorage.setItem(LS_KEY, JSON.stringify(loaded)); } catch (e) {}
+        if (stop) return;
+        const recovered = src !== data.data;
+        // ซ่อมตอนเปิดแอป: (1) คิวที่ออกใบเสร็จแล้วแต่ยังไม่ปิด (2) ใบเสร็จเลขซ้ำ/void ทับเลขที่ใช้อยู่
+        const healed = healQueue(src.queue, src.receipts);
+        const hr = healReceipts(src.receipts, src.receiptSeq, src.receiptVoids);
+        const ha = healAppointments(src.appointments, src.pets, todayISO(), src.admitted);
+        let loaded = src;
+        if (healed !== src.queue || hr.changed || ha !== src.appointments) {
+          loaded = { ...src, queue: healed, receipts: hr.receipts, receiptSeq: hr.seq, receiptVoids: hr.voids, appointments: ha };
+          if (healed !== src.queue) console.log('[SB] ซ่อมคิวที่ออกใบเสร็จแล้วแต่ยังไม่ปิด ✓');
+          if (hr.changed) console.log('[SB] ซ่อมใบเสร็จเลขซ้ำ/void ✓');
+          if (ha !== src.appointments) console.log('[SB] ปิดนัดที่เลยวันแล้วอัตโนมัติ ✓');
+        }
         lastSyncedAt.current = data.updated_at || null;
-        setBase(data.data);                          // ฐาน = สิ่งที่อยู่บนคลาวด์จริง (ถ้า heal แล้วต่างจากฐาน → save effect จะ push ให้)
+        setBase(data.data);                          // ฐาน = สิ่งที่อยู่บนคลาวด์จริง (ถ้า heal/กู้งานค้าง แล้วต่างจากฐาน → save effect จะ push ให้)
+        hydrated.current = true;
+        // ผู้ใช้กดอะไรไประหว่างรอโหลด → merge เก็บไว้ ไม่ทับทิ้ง
+        commit((cur) => {
+          if (cur === bootRef.current) return loaded;
+          try { return mergeState(bootRef.current, cur, loaded); } catch (e) { return loaded; }
+        });
+        left.forEach((p) => {   // ย้ายงานค้างมาเป็นของแท็บนี้แล้ว (save effect เก็บไว้ในชื่อเราก่อน) → ลบของเดิม
+          pendingSave(data.data, stateRef.current).then(() => pendingClear(p.owner));
+        });
+        if (recovered) pushToast('💾 กู้งานที่ยังไม่ได้บันทึกจากรอบก่อนให้แล้ว');
       } else {
         console.log('[SB] no data in Supabase yet, using localStorage');
+        hydrated.current = true;
       }
-      hydrated.current = true; // โหลดเสร็จแล้ว (มี/ไม่มีข้อมูลก็ตาม) → เริ่ม save ขึ้นคลาวด์ได้
+      setSyncState((v) => (v === 'error' ? 'ok' : v));
       setBooted(true);
-    });
+    };
+    load();
+    return () => { stop = true; clearTimeout(retry); };
   }, []);
 
   // save to localStorage + Supabase on every state change (แบบกันชน)
   useEffect(() => {
     let stateStr = null;
     try { stateStr = JSON.stringify(state); localStorage.setItem(LS_KEY, stateStr); } catch (e) {}
-    if (!(supa && hydrated.current)) return;
+    if (!supa) return;
+    if (!hydrated.current) {   // ยังโหลดคลาวด์ไม่ได้: เก็บงานไว้ในเครื่องก่อน
+      if (state !== bootRef.current) pendingSave(bootRef.current, state);
+      return;
+    }
+    clearTimeout(sbSaveTimer);   // ต้องล้างก่อนเช็ค — timer เก่าที่ค้างจะหยิบจังหวะผิดไปเขียน
     // ไม่มีอะไรใหม่จากฐาน (เช่นเพิ่งโหลด/merge เสร็จ) → ไม่ต้องเซฟซ้ำ
-    if (stateStr && baseStrRef.current && stateStr === baseStrRef.current) return;
-    clearTimeout(sbSaveTimer);
-    sbSaveTimer = setTimeout(async () => {
-      if (savingRef.current) { clearTimeout(sbSaveTimer); sbSaveTimer = setTimeout(() => setState((s) => ({ ...s })), 800); return; } // มีเซฟค้างอยู่ → เลื่อนไปก่อน
-      savingRef.current = true;
-      const mine = state, mineStr = stateStr;
+    if (stateStr && baseStrRef.current && stateStr === baseStrRef.current) {
+      if (!savingRef.current) { pendingClear(); setSyncState('ok'); }
+      return;
+    }
+    pendingSave(baseRef.current || bootRef.current, state);
+    setSyncState((v) => (v === 'error' ? v : 'saving'));
+    const run = async () => {
+      if (savingRef.current) { sbSaveTimer = setTimeout(run, 800); return; } // มีเซฟค้างอยู่ → เลื่อนไปก่อน
+      savingRef.current = true; saveGen.current += 1;
+      const mine = stateRef.current;   // ล่าสุดจริง ณ ตอนเริ่มเซฟ
       const saveStartedAt = Date.now();
-      const res = await cloudSave(supa, lastSyncedAt.current, baseRef.current || {}, mine);
+      let res;
+      // ทุกทางต้องปลด savingRef — ถ้าค้าง true (เน็ตหลุด/เครื่องหลับกลางคัน) จะไม่เซฟอีกเลยจนกว่าจะรีเฟรช
+      try { res = await _withTimeout(cloudSave(supa, lastSyncedAt.current, baseRef.current || {}, mine), 90000); }
+      catch (e) { res = { ok: false, error: e }; }
       savingRef.current = false;
-      if (!res.ok) { console.error('[SB] save error:', res.error && res.error.message); return; }
+      if (!res.ok) {
+        console.error('[SB] save error:', res.error && res.error.message);
+        setSyncState('error');
+        clearTimeout(sbSaveTimer); sbSaveTimer = setTimeout(run, 6000);   // ลองใหม่เอง ไม่รอให้มีคนกดอะไร
+        return;
+      }
       // กู้จากไฟล์สำรองขึ้นคลาวด์แล้ว → เปิดตัวกันใบเสร็จหายกลับ (เฉพาะรอบเซฟที่เริ่มหลังกดกู้ — รอบที่ค้างอยู่ก่อนหน้าไม่นับ)
       if (_allowReceiptDrop && saveStartedAt > _importAt) _allowReceiptDrop = false;
       lastSyncedAt.current = res.ts;
       setBase(res.state);
-      // ถ้ามีการ merge (ผลต่างจากที่เราเซฟไป) → เอาผล merge มาแสดง เพื่อไม่ให้ของเครื่องอื่นหาย
-      try {
-        if (baseStrRef.current !== mineStr) { setState(res.state); console.log('[SB] saved + merged changes from another device ✓'); }
-        else { console.log('[SB] saved to Supabase ✓'); }
-      } catch (e) { console.log('[SB] saved ✓'); }
-    }, 2000);
+      // เอาผลที่อยู่บนคลาวด์มาแสดง — แต่ห้ามทับสิ่งที่ผู้ใช้กดระหว่างเซฟ (การเซฟใช้เวลาหลายวินาที)
+      // เดิม setState(res.state) ตรงๆ → กดจบเคสระหว่างเซฟแล้วคิวเด้งกลับ "กำลังตรวจ" ใบเสร็จหาย ไม่เหลือร่องรอย (ลีโอ Q3466, 27 ธ.ค. 69)
+      // ต้อง merge เสมอ: ฐาน = ที่ส่งไปเซฟ · ของเรา = หน้าจอตอนนี้ · ของเขา = ผลบนคลาวด์
+      commit((cur) => {
+        if (cur === mine) return res.state;
+        if (res.state === mine) return cur;
+        try { return mergeState(mine, cur, res.state); } catch (e) { console.error('[SB] rebase error:', e.message); return cur; }
+      });
+      const clean = stateRef.current === res.state;
+      if (clean) pendingClear();
+      setSyncState(clean ? 'ok' : 'saving');   // ไม่ clean = มีของที่กดระหว่างเซฟ รอบถัดไปจะเซฟต่อเอง
+      console.log(res.state === mine ? '[SB] saved to Supabase ✓' : '[SB] saved + merged changes from another device ✓');
+    };
+    sbSaveTimer = setTimeout(run, 2000);
   }, [state]);
+
+  // ปิด/รีเฟรชทั้งที่ยังเซฟไม่เสร็จ → เบราว์เซอร์ถามยืนยันก่อน (ถ้ายืนยันออก งานยังอยู่ในเครื่อง เปิดใหม่กู้ให้เอง)
+  useEffect(() => {
+    const fn = (e) => {
+      let clean = !hydrated.current; try { clean = clean || (!savingRef.current && JSON.stringify(stateRef.current) === baseStrRef.current); } catch (er) {}
+      if (!clean) { e.preventDefault(); e.returnValue = ''; }
+    };
+    window.addEventListener('beforeunload', fn);
+    return () => window.removeEventListener('beforeunload', fn);
+  }, []);
 
   // live-sync หลายเครื่อง: ดึงข้อมูลจากเครื่องอื่นมาแสดงทุก 12 วิ (เฉพาะเมื่อมีการแก้ใหม่จริง)
   useEffect(() => {
@@ -784,15 +879,17 @@ function App() {
       if (!hydrated.current) return;
       supa.from('app_state').select('updated_at').eq('id', 'main').maybeSingle().then(({ data, error }) => {
         if (error || !data || !data.updated_at) return;
-        // ยังไม่เคยมีฐานเวลา → จดไว้เฉยๆ ไม่ดึง
-        if (!lastSyncedAt.current) { lastSyncedAt.current = data.updated_at; return; }
-        // ไม่ใหม่กว่าที่เรารู้ (รวมถึงงานที่เราเพิ่งเขียนเอง) → ข้าม
-        if (data.updated_at <= lastSyncedAt.current) return;
+        // เวอร์ชันเดียวกับที่เรารู้ (รวมถึงงานที่เราเพิ่งเขียนเอง) → ข้าม
+        // เทียบแค่ "ต่างกันไหม" ไม่เทียบว่าใครใหม่กว่า — เวลานี้มาจากนาฬิกาของแต่ละเครื่อง ซึ่งอาจเดินไม่ตรงกัน
+        if (data.updated_at === lastSyncedAt.current) return;
         if (savingRef.current) return;   // กำลังเซฟอยู่ → รอบนี้ข้ามไปก่อน (เดี๋ยว cloudSave merge ให้เอง)
+        const gen = saveGen.current;
         // มีเครื่องอื่นแก้มาใหม่ → ดึงของเขามา "merge" กับของเรา (ไม่ทับงานที่เรายังไม่เซฟ)
         supa.from('app_state').select('data, updated_at').eq('id', 'main').maybeSingle().then(({ data: full }) => {
           if (!full?.data?.pets || !full?.data?.queue) return;
-          setState((cur) => {
+          // ระหว่างดึง มีเซฟเริ่ม/เพิ่งเสร็จ → ของที่ดึงมาอาจเก่ากว่าที่เราเพิ่งเขียน (ใบใหม่ของเราจะดูเหมือนถูกลบ) → ทิ้ง รอรอบหน้า
+          if (savingRef.current || gen !== saveGen.current || full.updated_at === lastSyncedAt.current) return;
+          commit((cur) => {
             let next;
             try { next = mergeState(baseRef.current || cur, cur, full.data); } catch (e) { next = full.data; }
             setBase(full.data);                        // ฐานใหม่ = เวอร์ชันคลาวด์ที่เพิ่ง merge ด้วย
@@ -812,8 +909,6 @@ function App() {
   // เช็ค version.json ทุก 1 นาที · รีเฟรชเองเมื่อปลอดภัย (ข้อมูลเซฟขึ้นคลาวด์แล้ว + อยู่หน้าคิว ไม่ได้เปิดเคส/ไม่มีคนใช้งาน 3 นาที หรือสลับไปแท็บอื่น)
   const [newBuild, setNewBuild] = useState(false);
   const lastInputAt = useRef(Date.now());
-  const stateRef = useRef(state);
-  stateRef.current = state;
   // กดรีเฟรชเอง: รอให้งานล่าสุดเซฟขึ้นคลาวด์ก่อน (เปิดใหม่จะโหลดจากคลาวด์ — ของที่ยังไม่เซฟจะหาย)
   const reloadWhenSaved = () => {
     const go = () => {
@@ -1668,10 +1763,16 @@ function App() {
               </span>
             );
           })()}
-          <span className="chip chip-mint nav-label">
-            <span style={{ width: 7, height: 7, borderRadius: 99, background: 'var(--mint-deep)', display: 'inline-block' }}></span>
-            พร้อมใช้งาน
-          </span>
+          {syncState === 'error' ? (
+            <span className="chip chip-blush" style={{ fontWeight: 800 }} title="เน็ตหลุดหรือคลาวด์ไม่ตอบ — งานเก็บอยู่ในเครื่องนี้ ระบบกำลังลองบันทึกใหม่เอง อย่าเพิ่งปิดหน้า">⚠️ ยังไม่ขึ้นคลาวด์ · กำลังลองใหม่</span>
+          ) : syncState === 'saving' ? (
+            <span className="chip chip-butter nav-label">⏳ กำลังบันทึก…</span>
+          ) : (
+            <span className="chip chip-mint nav-label">
+              <span style={{ width: 7, height: 7, borderRadius: 99, background: 'var(--mint-deep)', display: 'inline-block' }}></span>
+              บันทึกแล้ว
+            </span>
+          )}
         </header>
 
         <main className="main-body" data-screen-label={titles[page]}>
