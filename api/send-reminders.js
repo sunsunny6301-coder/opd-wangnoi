@@ -297,33 +297,37 @@ module.exports = async function handler(req, res) {
   let patchError = null;
   if (sentIds.size > 0) {
     try {
-      const fresh = await fetch(`${SB_URL}/rest/v1/app_state?id=eq.main&select=data`, {
-        headers: { apikey: SB_KEY, Authorization: `Bearer ${SB_KEY}` },
-      });
-      const freshRows = fresh.ok ? await fresh.json() : [];
-      const latest = (freshRows[0] && freshRows[0].data) ? freshRows[0].data : appState;
-      const latestAppts = Array.isArray(latest.appointments) ? latest.appointments : [];
-
-      const mergedAppts = latestAppts.map(a =>
-        sentIds.has(a.id) && !a.reminderSent
-          ? { ...a, reminderSent: true, reminderSentAt: todayThaiIso(), reminderVia: 'auto' }   // วันที่ส่งจริง (ไม่ใช่วันนัด)
-          : a
-      );
-
-      const r = await fetch(`${SB_URL}/rest/v1/app_state?id=eq.main`, {
-        method: 'PATCH',
-        headers: {
-          apikey: SB_KEY,
-          Authorization: `Bearer ${SB_KEY}`,
-          'Content-Type': 'application/json',
-          Prefer: 'return=minimal',
-        },
-        body: JSON.stringify({
-          data: { ...latest, appointments: mergedAppts },
-          updated_at: new Date().toISOString(),
-        }),
-      });
-      if (!r.ok) patchError = `PATCH HTTP ${r.status}`;
+      // เขียนแบบล็อกเวอร์ชัน (updated_at ต้องยังเท่าเดิม) — แอปเซฟแทรกระหว่างอ่าน→เขียน = เขียนไม่ติด → อ่านใหม่แล้วลองอีก
+      // ไม่งั้นทับงานที่คลินิกเพิ่งกด (เช่นกดจบเคสตอน 8 โมงพอดี)
+      patchError = 'บันทึกสถานะส่งไม่สำเร็จ (มีการแก้ข้อมูลพร้อมกันตลอด)';
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const fresh = await fetch(`${SB_URL}/rest/v1/app_state?id=eq.main&select=data,updated_at`, {
+          headers: { apikey: SB_KEY, Authorization: `Bearer ${SB_KEY}` },
+        });
+        const row = fresh.ok ? (await fresh.json())[0] : null;
+        if (!row || !row.data) { patchError = `GET HTTP ${fresh.status}`; continue; }   // อ่านไม่ได้ → ห้ามเขียนของเก่าทับ
+        const latest = row.data;
+        const mergedAppts = (Array.isArray(latest.appointments) ? latest.appointments : []).map(a =>
+          sentIds.has(a.id) && !a.reminderSent
+            ? { ...a, reminderSent: true, reminderSentAt: todayThaiIso(), reminderVia: 'auto' }   // วันที่ส่งจริง (ไม่ใช่วันนัด)
+            : a
+        );
+        const r = await fetch(`${SB_URL}/rest/v1/app_state?id=eq.main&updated_at=eq.${encodeURIComponent(row.updated_at)}&select=updated_at`, {
+          method: 'PATCH',
+          headers: {
+            apikey: SB_KEY,
+            Authorization: `Bearer ${SB_KEY}`,
+            'Content-Type': 'application/json',
+            Prefer: 'return=representation',
+          },
+          body: JSON.stringify({
+            data: { ...latest, appointments: mergedAppts },
+            updated_at: new Date().toISOString(),
+          }),
+        });
+        if (!r.ok) { patchError = `PATCH HTTP ${r.status}`; continue; }
+        if ((await r.json()).length === 1) { patchError = null; break; }
+      }
     } catch (e) {
       // SMS ส่งแล้วแต่ mark ไม่ได้ — รายงานกลับไปด้วย แต่ไม่ fail ทั้ง request
       patchError = e.message;

@@ -30,25 +30,54 @@ function merge3obj(b, m, t) {
   });
   return out;
 }
-// รวม array ที่มี key: เก็บของที่ "ฝ่ายใดฝ่ายหนึ่งเพิ่มใหม่" · เอาออกเฉพาะที่ "เคยมีในฐานแล้วถูกลบ"
-// รายการที่อยู่ทั้งคู่ → 3-way: เราไม่แก้→ของเขา · เราแก้→ของเรา (มี mergeItem ก็รวมย่อยต่อ)
+// เท่ากันไหม โดยไม่สนลำดับ key — ฐานข้อมูลคืน object ที่เรียง key ใหม่ เทียบ string ตรงๆ จะนึกว่าถูกแก้
+function _canon(v) { return JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x)) ? Object.keys(x).sort().reduce((o, y) => { o[y] = x[y]; return o; }, {}) : x); }
+function _same(a, b) { return a === b || JSON.stringify(a) === JSON.stringify(b) || _canon(a) === _canon(b); }
+// ตัวระบุถาวรของสิ่งที่สร้างใหม่ (สัตว์/คิว/ใบเสร็จ) — HN/เลขคิว/เลขใบเสร็จ สองเครื่องออกพร้อมกันได้เลขเดียวกัน จึงใช้แยกว่าใครเป็นใครไม่ได้
+const TAB_ID = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+let _uidN = 0;
+const _uid = () => `${TAB_ID}-${(++_uidN).toString(36)}`;
+// key ซ้ำใน array เดียวกัน (เช่นประวัติไม่มีเลขคิว 2 รายการวันเดียวกัน) → ต่อท้ายลำดับ ไม่ให้ทับกันเหลืออันเดียว
+function _keyed(arr, keyFn) {
+  const m = new Map(), n = {};
+  (arr || []).forEach((x) => { const k = keyFn(x); if (k == null || k === '') return; const c = n[k] = (n[k] || 0) + 1; m.set(c > 1 ? `${k}#${c}` : String(k), x); });
+  return m;
+}
+// รวม array ที่มี key แบบ 3-way: ฝ่ายเดียวแก้ → เอาฝ่ายที่แก้ · แก้ทั้งคู่ → รวมราย field (mergeItem ถ้ามี)
+// ฝ่ายหนึ่งลบ: อีกฝ่ายไม่ได้แตะ → ลบ · อีกฝ่ายแก้ไว้ → เก็บ (ของที่เพิ่งมีคนทำงานอยู่ ห้ามหาย)
 function mergeArrayById(base, mine, theirs, keyFn, mergeItem) {
-  const b = _indexBy(base, keyFn), m = _indexBy(mine, keyFn), t = _indexBy(theirs, keyFn);
-  const keys = []; const seen = {};
-  (mine || []).concat(theirs || []).forEach((x) => { const k = keyFn(x); if (k != null && k !== '' && !seen[k]) { seen[k] = 1; keys.push(String(k)); } });
+  const b = _keyed(base, keyFn), m = _keyed(mine, keyFn), t = _keyed(theirs, keyFn);
   const out = [];
-  keys.forEach((k) => {
-    const bi = b[k], mi = m[k], ti = t[k];
+  // ลำดับยึดของเขา (คลาวด์) แล้วต่อท้ายด้วยของใหม่ของเรา → ถ้าเราไม่มีอะไรใหม่ ผลจะเหมือนคลาวด์ทุกตัวอักษร ไม่ต้องเซฟวนไปมา
+  new Set([...t.keys(), ...m.keys()]).forEach((k) => {
+    const bi = b.get(k), mi = m.get(k), ti = t.get(k);
     if (mi && ti) {
-      if (bi && JSON.stringify(mi) === JSON.stringify(bi)) out.push(ti);   // เราไม่แตะรายการนี้ → เอาของเขา (ที่อาจแก้มา)
-      else out.push(mergeItem ? mergeItem(bi, mi, ti) : mi);               // เราแก้ (หรือไม่มีฐาน) → ของเรา/รวมย่อย
-    }
-    else if (mi && !ti) { if (!bi) out.push(mi); }                     // มีแต่ของเรา: เพิ่งเพิ่ม→เก็บ / เขาลบ→เอาออก
-    else if (!mi && ti) { if (!bi) out.push(ti); }                     // มีแต่ของเขา: เขาเพิ่ง add→เก็บ / เราลบ→เอาออก
+      if (mi === ti || (bi && _same(mi, bi))) out.push(ti);
+      else if (bi && _same(ti, bi)) out.push(mi);
+      else if (mergeItem !== mergeStock && _same(mi, ti)) out.push(ti);   // สต็อก: สองเครื่องขายเท่ากันพอดี ค่าเหมือนกันแต่ต้องหักทั้งคู่
+      else out.push(mergeItem ? mergeItem(bi, mi, ti) : bi ? merge3obj(bi, mi, ti) : mi);
+    } else if (!bi || !_same(mi || ti, bi)) out.push(mi || ti);
   });
   return out;
 }
-function _visitKey(v) { return `${v.q || ''}|${v.date || ''}`; }
+// สต็อก: สองเครื่องขายของชิ้นเดียวกันพร้อมกัน → หักรวมทั้งคู่ (จำนวน = ของเขา + ส่วนที่เราเปลี่ยน)
+function mergeStock(b, m, t) {
+  const out = b ? merge3obj(b, m, t) : { ...m };
+  if (b) { const q = (Number(t.qty) || 0) + (Number(m.qty) || 0) - (Number(b.qty) || 0); if (isFinite(q)) out.qty = Math.max(0, q); }
+  return out;
+}
+// คิว: แก้พร้อมกันคนละ field → รวม · สถานะชนกัน → เอาขั้นที่ไปไกลกว่า (จบแล้วต้องไม่เด้งกลับ)
+const _Q_RANK = { wait: 0, exam: 1, cashier: 2, admitted: 3, done: 4 };
+function mergeQueueItem(b, m, t) {
+  const out = merge3obj(b, m, t);
+  if (m.status !== t.status && (!b || (m.status !== b.status && t.status !== b.status))) {
+    const win = (_Q_RANK[t.status] || 0) > (_Q_RANK[m.status] || 0) ? t : m;
+    ['status', 'paid', 'doneDate', 'charges'].forEach((k) => { if (win[k] === undefined) delete out[k]; else out[k] = win[k]; });
+  }
+  return out.status === 'done' && out.draft && !out.draft.onDone ? _noDraft(out) : out;
+}
+// ประวัติที่ไม่มีเลขคิว: ใช้เนื้อหาเป็น key (วันเดียวกันมีหลายรายการได้)
+function _visitKey(v) { return v.q ? `${v.q}|${v.date || ''}` : `|${v.date || ''}|${_canon([v.items || [], v.cc || '', v.dx || ''])}`; }
 function mergePet(b, m, t) {
   const visits = mergeArrayById((b && b.visits) || [], m.visits || [], t.visits || [], _visitKey)
     .sort((a, x) => (a.date < x.date ? 1 : a.date > x.date ? -1 : 0));   // ล่าสุดอยู่บนสุดเสมอ (กัน visit ที่ merge มาจมท้าย)
@@ -71,7 +100,7 @@ function _mergeVoids3(b, m, t) {
     const bs = new Set((((b || {})[y]) || []).map(Number)), ms = new Set((((m || {})[y]) || []).map(Number)), ts = new Set((((t || {})[y]) || []).map(Number));
     const all = new Set([...ms, ...ts]);
     // อยู่ทั้งสองฝ่าย = คงไว้ · อยู่ฝ่ายเดียว = เก็บเฉพาะที่ฝ่ายนั้นเพิ่งยกเลิกเพิ่ม (ไม่อยู่ในฐาน) · อยู่ในฐานแต่อีกฝ่ายเอาออก = ถูกใช้แล้ว → ตัด
-    out[y] = [...all].filter((n) => (ms.has(n) && ts.has(n)) || !bs.has(n));
+    out[y] = [...all].filter((n) => (ms.has(n) && ts.has(n)) || !bs.has(n)).sort((p, q) => p - q);   // เรียงเสมอ — ลำดับต่างกันจะทำให้สองเครื่องเซฟทับกันวนไม่จบ
   });
   return out;
 }
@@ -104,6 +133,12 @@ function _noDraft(x) { if (!x || !('draft' in x)) return x; const { draft, ...re
 function _voidSetOf(voids) { const s = {}; Object.keys(voids || {}).forEach((y) => { s[y] = new Set((voids[y] || []).map(Number)); }); return s; }
 function _parseNo(no) { const p = String(no).split('-'); return { year: parseInt(p[1], 10) || 0, seq: parseInt(p[2], 10) || 0 }; }
 function _rcptNatKey(r) { return `${r.hn}|${r.q || ''}|${r.date}|${r.type || 'opd'}`; }
+// ใบเดียวกันไหม: มี uid → ดู uid · ใบเก่าไม่มี uid → ดูเคส (ใบที่ไม่มีเลขคิว เช่นขายหน้าร้าน ต้องรายการตรงกันด้วย ไม่งั้นสองเครื่องขายพร้อมกันเหลือใบเดียว)
+function _sameRcpt(a, b, known) {
+  if (!a || !b) return false;
+  if (a.uid || b.uid) return a.uid === b.uid;
+  return _rcptNatKey(a) === _rcptNatKey(b) && (!!a.q || !!known || (a.total === b.total && _same(a.items, b.items)));
+}
 function _fmtNo(year, seq) { return `RCP-${year}-${String(seq).padStart(5, '0')}`; }
 // เดินเลขถัดไปที่ยังไม่ถูกใช้ (ข้ามเลขที่ used) แล้วอัปเดต seq
 function _nextFreeNo(year, seq, used) {
@@ -122,21 +157,21 @@ function mergeReceipts(base, mine, theirs, voids, seqIn) {
   const vset = _voidSetOf(voids);
   const isVoided = (no) => { const { year, seq } = _parseNo(no); return !!(vset[year] && vset[year].has(seq)); };
   const nos = []; const seen = {};
-  (mine || []).concat(theirs || []).forEach((r) => { if (r && r.no && !seen[r.no]) { seen[r.no] = 1; nos.push(r.no); } });
+  (theirs || []).concat(mine || []).forEach((r) => { if (r && r.no && !seen[r.no]) { seen[r.no] = 1; nos.push(r.no); } });
   const kept = [], collisions = [], log = [];
   nos.forEach((no) => {
     const m = mi[no], t = ti[no], b = bi[no];
     if (m && t) {
-      if (_rcptNatKey(m) === _rcptNatKey(t)) kept.push((b && JSON.stringify(m) === JSON.stringify(b)) ? t : m); // ใบเดียวกัน → 3-way
+      if (_sameRcpt(m, t, b)) kept.push(_same(m, t) ? t : !b ? m : _same(m, b) ? t : _same(t, b) ? m : merge3obj(b, m, t)); // ใบเดียวกัน → 3-way
       // เลขเดียวกันแต่คนละเคส และฝ่ายหนึ่งยังเหมือนฐาน = อีกฝ่ายยกเลิกแล้วใช้เลขซ้ำ (หรือแก้วันที่ในใบ) → เอาฝ่ายที่เปลี่ยน
       // ไม่งั้นใบที่ยกเลิกไปแล้วจะฟื้นกลับมาเป็นบิลซ้ำเลขใหม่
-      else if (b && _rcptNatKey(b) === _rcptNatKey(t)) kept.push(m);
-      else if (b && _rcptNatKey(b) === _rcptNatKey(m)) kept.push(t);
-      else { kept.push(m); collisions.push(t); }                                                                // เลขซ้ำคนละเคส
+      else if (_sameRcpt(b, t, true)) kept.push(m);
+      else if (_sameRcpt(b, m, true)) kept.push(t);
+      else { kept.push(t); collisions.push(m); }                                                                // เลขซ้ำคนละเคส (ปกติ resolveIds แก้ให้ก่อนแล้ว)
     } else {                                    // มีข้างเดียว: ยกเลิกจริง(อยู่ใน void)→ตัด · ไม่งั้นเก็บ (กันหลุด)
       // ใบที่ไม่อยู่ในฐาน = เพิ่งออกใหม่ (อาจหยิบเลขจาก pool มาใช้) → เก็บเสมอ ห้ามตัดเพราะเลขยังค้างใน pool ของอีกเครื่อง
       // ตัดได้เฉพาะใบที่ "เคยมีในฐาน" แล้วฝ่ายหนึ่งยกเลิก (เลขเข้า pool)
-      if (b && isVoided(no)) log.push(`ยกเลิก ${no}`); else kept.push(m || t);
+      if (b && isVoided(no)) log.push(`ยกเลิก ${no}`); else kept.push(t || m);
     }
   });
   const seq = { ...(seqIn || {}) };
@@ -220,9 +255,115 @@ function healAppointments(appointments, pets, todayStr, admitted) {
 }
 if (typeof window !== 'undefined') { window.__healAppointments = healAppointments; window.judgeAppointment = judgeAppointment; }
 
+// ════════ เลขชนกันระหว่างเครื่อง (HN / คิว / ใบเสร็จ) ════════
+// สองเครื่องรับลูกค้าใหม่พร้อมกันได้ HN+คิวเดียวกัน → เดิม merge นึกว่าเป็นตัวเดียวกัน ลูกค้าหายไปหนึ่งราย/ประวัติลงผิดตัว
+// กติกา: เลขที่ขึ้นคลาวด์แล้วเป็นของคนนั้น · ฝ่ายเราเลื่อนไปเลขถัดไป แล้วตามแก้ทุกที่ที่อ้างถึง
+const _numOf = { hn: (h) => parseInt(String(h).slice(2), 10) || 0, q: (q) => parseInt(String(q || '').replace(/\D/g, ''), 10) || 0 };
+const _mkNo = { hn: (n, like) => String(like).slice(0, 2) + String(n).padStart(5, '0'), q: (n) => 'Q' + String(n).padStart(3, '0') };
+function _sameEnt(a, b, known) {
+  if (a.uid || b.uid) return a.uid === b.uid;
+  return !!known || (a.petName || a.name) === (b.petName || b.name);
+}
+function _idMap(kind, bArr, mArr, tArr) {
+  const map = {}; const b = _indexBy(bArr, (x) => x[kind]), t = _indexBy(tArr, (x) => x[kind]), tu = _indexBy(tArr, (x) => x.uid);
+  let top = -1;
+  const fresh = (like) => { if (top < 0) top = [...(mArr || []), ...(tArr || [])].reduce((n, x) => Math.max(n, _numOf[kind](x[kind])), 0); top += 1; return _mkNo[kind](top, like); };
+  (mArr || []).forEach((x) => {
+    const id = x[kind], bi = b[id], ti = t[id];
+    if (bi && ti && bi.uid === x.uid && ti.uid === x.uid) return;
+    const dup = x.uid && tu[x.uid];                    // ตัวนี้ขึ้นคลาวด์ไปแล้วด้วยเลขอื่น → ใช้เลขนั้น ไม่สร้างซ้ำ
+    if (dup) { if (dup[kind] !== id) map[id] = dup[kind]; return; }
+    if (!ti || _sameEnt(x, ti, bi)) return;
+    if (bi && _sameEnt(bi, ti, true)) return;          // เราลบตัวเดิมแล้วใช้เลขซ้ำ
+    if (bi && _sameEnt(bi, x, true) && _same(bi, x)) return;   // เขาลบตัวเดิมแล้วใช้เลขซ้ำ เราไม่ได้แตะ
+    map[id] = fresh(id);
+  });
+  return map;
+}
+function _rcptMap(base, M, T) {
+  const b = _indexBy(base.receipts, (r) => r.no), t = _indexBy(T.receipts, (r) => r.no), tu = _indexBy(T.receipts, (r) => r.uid);
+  const top = {}; const out = [];
+  (M.receipts || []).forEach((r) => {
+    if (!r || !r.no || (b[r.no] && _sameRcpt(b[r.no], r, true))) return;
+    const id = { no: r.no, uid: r.uid, key: `${r.hn}|${r.q || ''}|${r.type || 'opd'}` };
+    const dup = r.uid && tu[r.uid];
+    if (dup) { if (dup.no !== r.no) out.push({ ...id, to: dup.no }); return; }
+    const ti = t[r.no];
+    if (!ti || _sameRcpt(r, ti) || (b[r.no] && _sameRcpt(b[r.no], ti, true))) return;
+    const { year } = _parseNo(r.no);
+    if (top[year] == null) top[year] = [...(M.receipts || []), ...(T.receipts || [])].reduce((n, x) => { const p = _parseNo(x.no); return p.year === year ? Math.max(n, p.seq) : n; }, Math.max(Number((M.receiptSeq || {})[year]) || 0, Number((T.receiptSeq || {})[year]) || 0));
+    top[year] += 1; out.push({ ...id, to: _fmtNo(year, top[year]) });
+  });
+  return out;
+}
+// เปลี่ยนเลขใน state ตาม map { hn, q, rc } ทุกที่ที่อ้างถึง · เลขปลายทางมีคนใช้อยู่ใน state นี้ → เลื่อนคนนั้นไปเลขว่างก่อน
+function applyRemap(s, map) {
+  let out = s;
+  const full = {};
+  [['hn', s.pets], ['q', s.queue]].forEach(([kind, arr]) => {
+    const m = { ...((map && map[kind]) || {}) }; const to = new Set(Object.values(m));
+    if (to.size) {
+      let top = [...(arr || []).map((x) => x[kind]), ...to].reduce((n, x) => Math.max(n, _numOf[kind](x)), 0);
+      (arr || []).forEach((x) => { if (to.has(x[kind]) && !(x[kind] in m)) { top += 1; m[x[kind]] = _mkNo[kind](top, x[kind]); } });
+    }
+    full[kind] = m;
+  });
+  const H = full.hn, Q = full.q, hasH = Object.keys(H).length > 0, hasQ = Object.keys(Q).length > 0;
+  if (hasH || hasQ) {
+    const fix = (x) => { const h = x.hn in H, q = x.q in Q; return h || q ? { ...x, ...(h ? { hn: H[x.hn] } : {}), ...(q ? { q: Q[x.q] } : {}) } : x; };
+    const each = (l) => (l ? l.map(fix) : l);
+    out = { ...s, queue: each(s.queue), receipts: each(s.receipts), appointments: each(s.appointments), admitted: each(s.admitted),
+      pets: (s.pets || []).map((p) => { const y = fix(p); return hasQ && (y.visits || []).some((v) => v.q in Q) ? { ...y, visits: y.visits.map((v) => (v.q in Q ? { ...v, q: Q[v.q] } : v)) } : y; }) };
+  }
+  const rc = (map && map.rc) || [];
+  if (rc.length) {
+    let list = [...(out.receipts || [])]; const voids = {}; const seq = { ...(out.receiptSeq || {}) };
+    Object.keys(out.receiptVoids || {}).forEach((y) => { voids[y] = (out.receiptVoids[y] || []).map(Number); });
+    const isIt = (r, e) => r.no === e.no && (e.uid || r.uid ? r.uid === e.uid : `${r.hn}|${r.q || ''}|${r.type || 'opd'}` === e.key);
+    const hit = rc.map((e) => list.findIndex((r) => isIt(r, e)));
+    const moving = new Set(hit.filter((i) => i >= 0)); const to = new Set(rc.map((e) => e.to));
+    list = list.map((r, i) => {   // เลขปลายทางถูกใช้อยู่โดยใบอื่นของเรา → เลื่อนใบนั้น
+      if (moving.has(i) || !to.has(r.no)) return r;
+      const { year } = _parseNo(r.no);
+      const top = [...list.map((x) => x.no), ...to].reduce((n, x) => { const p = _parseNo(x); return p.year === year ? Math.max(n, p.seq) : n; }, Number(seq[year]) || 0) + 1;
+      seq[year] = top; return { ...r, no: _fmtNo(year, top) };
+    });
+    rc.forEach((e, k) => {
+      const { year, seq: from } = _parseNo(e.no), n = _parseNo(e.to).seq;
+      seq[year] = Math.max(Number(seq[year]) || 0, n);
+      if (hit[k] >= 0) { list[hit[k]] = { ...list[hit[k]], no: e.to }; return; }
+      // ใบนั้นถูกยกเลิกไปแล้วใน state นี้ → เลขที่ว่างคือเลขใหม่ ไม่ใช่เลขเดิม (เลขเดิมเป็นของอีกเครื่อง)
+      voids[year] = [...new Set([...(voids[year] || []).filter((x) => x !== from), n])];
+    });
+    out = { ...out, receipts: list, receiptSeq: seq, receiptVoids: voids };
+  }
+  return out;
+}
+// ดึงของเครื่องอื่นมารวม — ถ้าในนั้นมีเซฟของเราที่นึกว่าล้มเหลว (เน็ตหลุดก่อนได้คำตอบ) ให้เริ่มจากรอบนั้น ไม่งั้นนับซ้ำ (หักสต็อก 2 รอบ)
+function pullState(base, cur, cloud, tries, tab) {
+  const hit = (tries || []).find((x) => ((cloud || {})._saves || {})[tab] === x.id);
+  return hit ? mergeState(hit.state, rebaseState(hit.mine, cur, hit.state, hit.remaps), cloud) : mergeState(base, cur, cloud);
+}
+// หลังเซฟ: เอาผลบนคลาวด์ (done) มารวมกับหน้าจอตอนนี้ (cur) โดยไม่ทับสิ่งที่กดระหว่างเซฟ · remaps = เลขที่ถูกเลื่อนระหว่างเซฟ
+function rebaseState(mine, cur, done, remaps) {
+  if (cur === mine) return done;
+  let m = mine, c = cur;
+  (remaps || []).forEach((r) => { m = applyRemap(m, r); c = applyRemap(c, r); });
+  return mergeState(m, c, done);
+}
+
 // รวมทั้ง state: scalar/ตั้งค่า = ของเราชนะ · collection = 3-way merge · เลขใบเสร็จ = กันหาย/กันซ้ำ · voids = union (ลบเลขที่ใช้อยู่)
-function mergeState(base, mine, theirs) {
-  base = base || {}; const M = mine || {}, T = theirs || {};
+// remaps (ถ้าส่งมา) = ที่จดว่าเลื่อนเลขอะไรของเราไปบ้าง
+function mergeState(base, mine, theirs, remaps) {
+  base = base || {}; let M = mine || {}; const T = theirs || {};
+  const map = { hn: _idMap('hn', base.pets, M.pets, T.pets), q: _idMap('q', base.queue, M.queue, T.queue), rc: [] };
+  if (Object.keys(map.hn).length || Object.keys(map.q).length) M = applyRemap(M, map);
+  map.rc = _rcptMap(base, M, T);
+  if (map.rc.length) M = applyRemap(M, { rc: map.rc });
+  if (Object.keys(map.hn).length || Object.keys(map.q).length || map.rc.length) {
+    if (remaps) remaps.push(map);
+    console.warn('[SB] เลขชนกับอีกเครื่อง → เลื่อนเลขของเรา', JSON.stringify(map));
+  }
   const voidsMerged = _mergeVoids3(base.receiptVoids, M.receiptVoids, T.receiptVoids);
   const seqMerged = _mergeSeq(M.receiptSeq, T.receiptSeq);
   const mr = mergeReceipts(base.receipts, M.receipts, T.receipts, voidsMerged, seqMerged);
@@ -234,23 +375,35 @@ function mergeState(base, mine, theirs) {
   Object.keys(voidsMerged).forEach((y) => { voidsClean[y] = (voidsMerged[y] || []).filter((sq) => !activeNos.has(_fmtNo(y, sq))); });
   const mergedPets = mergeArrayById(base.pets, M.pets, T.pets, (p) => p.hn, mergePet);
   const mergedAdmitted = mergeArrayById(base.admitted, M.admitted, T.admitted, (a) => a.id, mergeAdmitted);
-  return {
+  // อีกเครื่องลบสัตว์ (ยกเลิกคิวลูกค้าใหม่) แต่เรายังมีงานของตัวนั้นค้างอยู่ → คืนสัตว์ ไม่ให้คิวลอยไม่มีเจ้าของ
+  const mergedQueue = healQueue(mergeArrayById(base.queue, M.queue, T.queue, (q) => q.q, mergeQueueItem), mergedReceipts);
+  const haveHn = new Set(mergedPets.map((p) => p.hn));
+  [...mergedQueue, ...mergedAdmitted].forEach((x) => {
+    if (!x.hn || haveHn.has(x.hn)) return;
+    const p = [M, T, base].map((l) => (l.pets || []).find((y) => y.hn === x.hn)).find(Boolean);
+    if (p) { mergedPets.push(p); haveHn.add(p.hn); }
+  });
+  const res = {
     ...merge3obj(base, M, T),   // scalar/ตั้งค่า: เราไม่แก้ → เอาของเขา (กัน revert)
+    _saves: { ...(M._saves || {}), ...(T._saves || {}) },
     pets: mergedPets,
     // heal: คิวที่มีใบเสร็จแล้วต้องปิดเสมอ (กันสถานะถูก revert แล้วพนักงานกดจบซ้ำ)
-    queue: healQueue(mergeArrayById(base.queue, M.queue, T.queue, (q) => q.q), mergedReceipts),
+    queue: mergedQueue,
     receipts: mergedReceipts,
     appointments: healAppointments(mergeArrayById(base.appointments, M.appointments, T.appointments, (a) => a.id), mergedPets, todayISO(), mergedAdmitted),
     admitted: mergedAdmitted,
-    stock: mergeArrayById(base.stock, M.stock, T.stock, (s) => s.id),
-    shopStock: mergeArrayById(base.shopStock, M.shopStock, T.shopStock, (s) => s.id),
+    stock: mergeArrayById(base.stock, M.stock, T.stock, (s) => s.id, mergeStock),
+    shopStock: mergeArrayById(base.shopStock, M.shopStock, T.shopStock, (s) => s.id, mergeStock),
     services: mergeArrayById(base.services, M.services, T.services, (s) => s.id),
     chargeSets: mergeArrayById(base.chargeSets, M.chargeSets, T.chargeSets, (x) => x.id),
-    vets: _union(M.vets, T.vets),
-    assistants: _union(M.assistants, T.assistants),
+    vets: _union(T.vets, M.vets),
+    assistants: _union(T.assistants, M.assistants),
     receiptSeq: mr.seq,
     receiptVoids: voidsClean,
   };
+  const out = {};
+  [...Object.keys(T), ...Object.keys(res)].forEach((k) => { if (res[k] !== undefined) out[k] = _same(res[k], T[k]) ? T[k] : res[k]; });
+  return out;
 }
 if (typeof window !== 'undefined') window.__mergeState = mergeState;
 
@@ -259,17 +412,27 @@ if (typeof window !== 'undefined') window.__mergeState = mergeState;
 // (0 แถวถูกอัปเดต) → ดึงของเขามา merge กับของเรา แล้วลองเขียนใหม่ (retry) จนสำเร็จ → ไม่มีใครโดนทับ
 // คืน { ok, state (ผลสุดท้ายที่อยู่บนคลาวด์), ts (updated_at รูปแบบ canonical จากคลาวด์) }
 function _withTimeout(p, ms) { return new Promise((resolve, reject) => { const t = setTimeout(() => reject(new Error('หมดเวลาเชื่อมต่อ')), ms); Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); }); }); }
-async function cloudSave(client, expectedTs, baseState, myState, depth) {
-  depth = depth || 0;
+// opt.tries = เซฟที่ส่งไปแล้วแต่ไม่รู้ผล (เน็ตหลุดก่อนได้คำตอบ) — แต่ละรอบประทับ _saves[แท็บ] = id ไว้ในข้อมูล
+// ถ้าเจอ id นั้นบนคลาวด์ = รอบนั้นเข้าไปแล้ว → คืน landed ให้ผู้เรียกตั้งฐานใหม่ (ไม่งั้น merge ซ้ำ หักสต็อก 2 รอบ)
+let _saveN = 0;
+async function cloudSave(client, expectedTs, baseState, myState, opt) {
+  opt = opt || {};
+  const depth = opt.depth || 0, remaps = opt.remaps || [], tries = opt.tries || [], first = opt.first || myState;
   // ด่านสุดท้ายก่อนเขียน: ใบเสร็จที่มีบนคลาวด์ (ฐาน) ต้องไม่หายไปเฉยๆ — หายได้เฉพาะที่ยกเลิกจริง (เลขอยู่ใน pool)
   const g = guardReceipts(baseState, myState);
   if (g.restored.length) { myState = g.state; _notifyReceiptGuard(g.restored); }
-  const ts = new Date().toISOString();
   // ไม่รู้เวอร์ชันบนคลาวด์ (expectedTs ว่าง) → ห้ามเขียนทับแบบไม่ล็อก · ข้ามไปดึงของจริงมา merge ก่อน
   if (expectedTs) {
+    const id = `${Date.now().toString(36)}.${++_saveN}`, ts = new Date().toISOString();
+    const saves = { ...(myState._saves || {}), [TAB_ID]: id };
+    const keep = Object.keys(saves).sort((a, b) => (saves[a] < saves[b] ? 1 : -1)).slice(0, 40);
+    myState = { ...myState, _saves: keep.reduce((o, k) => { o[k] = saves[k]; return o; }, {}) };
+    const t = { id, mine: first, state: myState, remaps: [...remaps] };
+    tries.push(t); if (opt.onTry) opt.onTry();
     const { data: rows, error } = await client.from('app_state').update({ data: myState, updated_at: ts }).eq('id', 'main').eq('updated_at', expectedTs).select('updated_at');
-    if (error) return { ok: false, error };
-    if (rows && rows.length >= 1) return { ok: true, state: myState, ts: rows[0].updated_at || ts };
+    if (error) return { ok: false, error };                        // ไม่รู้ผล → ค้างไว้ใน tries
+    if (rows && rows.length >= 1) return { ok: true, state: myState, ts: rows[0].updated_at || ts, remaps };
+    tries.splice(tries.indexOf(t), 1);                             // ชนกับเครื่องอื่น = ไม่ได้เขียนแน่นอน
   }
   // 0 แถว → คลาวด์ไม่มีแถว (เขียนครั้งแรก) หรือมีเครื่องอื่นเขียนแซง
   const { data: cur, error: e1 } = await client.from('app_state').select('data, updated_at').eq('id', 'main').maybeSingle();
@@ -277,11 +440,14 @@ async function cloudSave(client, expectedTs, baseState, myState, depth) {
   if (!cur) {
     const insTs = new Date().toISOString();
     const { data: ins, error: e2 } = await client.from('app_state').insert({ id: 'main', data: myState, updated_at: insTs }).select('updated_at');
-    return e2 ? { ok: false, error: e2 } : { ok: true, state: myState, ts: (ins && ins[0] && ins[0].updated_at) || insTs };
+    return e2 ? { ok: false, error: e2 } : { ok: true, state: myState, ts: (ins && ins[0] && ins[0].updated_at) || insTs, remaps };
   }
-  if (depth >= 5) return { ok: false, error: new Error('merge retry เกินกำหนด') };  // กันวนไม่จบ
-  const merged = mergeState(baseState, myState, cur.data || {});
-  return cloudSave(client, cur.updated_at, cur.data || {}, merged, depth + 1);  // base = ของเขา, mine = merged
+  const hit = tries.find((x) => ((cur.data || {})._saves || {})[TAB_ID] === x.id);
+  if (hit) return { ok: false, landed: hit };
+  tries.length = 0;   // คลาวด์ขยับไปแล้ว รอบเก่าที่ค้างไม่มีทางเข้าได้อีก
+  if (depth >= 8) return { ok: false, error: new Error('merge retry เกินกำหนด') };  // กันวนไม่จบ
+  const merged = mergeState(baseState, myState, cur.data || {}, remaps);
+  return cloudSave(client, cur.updated_at, cur.data || {}, merged, { ...opt, depth: depth + 1, remaps, tries, first });  // base = ของเขา, mine = merged
 }
 if (typeof window !== 'undefined') window.__cloudSave = cloudSave;
 
@@ -354,7 +520,6 @@ function _bkDb() {
 // เก็บ { base, state } ไว้ในเครื่องระหว่างที่ยังเซฟไม่สำเร็จ → เปิดเว็บรอบหน้า merge ต่อกับคลาวด์ให้เอง
 // owner = แท็บที่เขียน: ลบได้เฉพาะของแท็บตัวเอง (แท็บอื่นเซฟเสร็จ ห้ามลบงานค้างของเรา)
 const PENDING_DB = 'opd-wangnoi-pending', PENDING_MAX_MS = 7 * 86400000;
-const TAB_ID = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 let _pendingDb = null;
 function _openPending() {
   if (!_pendingDb) _pendingDb = new Promise((resolve, reject) => {
@@ -369,7 +534,7 @@ async function _pendingTx(fn) {
   const db = await _openPending();
   return new Promise((resolve, reject) => { const tx = db.transaction('p', 'readwrite'); const rq = fn(tx.objectStore('p')); tx.oncomplete = () => resolve(rq && rq.result); tx.onerror = tx.onabort = () => reject(tx.error); });
 }
-const pendingSave = (base, state) => _pendingTx((st) => st.put({ owner: TAB_ID, at: Date.now(), base, state })).catch((e) => console.warn('[SB] เก็บงานค้างในเครื่องไม่ได้:', e && e.message));
+const pendingSave = (base, state, tries) => _pendingTx((st) => st.put({ owner: TAB_ID, at: Date.now(), base, state, tries: tries || [] })).catch((e) => console.warn('[SB] เก็บงานค้างในเครื่องไม่ได้:', e && e.message));
 const pendingClear = (owner) => _pendingTx((st) => st.delete(owner || TAB_ID)).catch(() => {});
 const pendingList = () => _pendingTx((st) => st.getAll()).then((l) => (l || []).filter((x) => x && x.base && x.state && x.state.pets).sort((a, b) => a.at - b.at)).catch(() => []);
 
@@ -424,7 +589,7 @@ function App() {
   const [navOpen, setNavOpen] = useState(false);
   const [page, setPage] = useState('dashboard');
   const [caseCtx, setCaseCtx] = useState(null);
-  const [payFor, setPayFor] = useState(null);
+  const [payForRaw, setPayFor] = useState(null);
   const [showBackup, setShowBackup] = useState(false);
   const [backupAt, setBackupAt] = useState(() => { try { return localStorage.getItem(BACKUP_AT_KEY) || ''; } catch (e) { return ''; } });
   const [booted, setBooted] = useState(false);   // โหลดคลาวด์ครั้งแรกเสร็จหรือยัง (ใช้โชว์ skeleton ตอนเครื่องใหม่)
@@ -457,6 +622,12 @@ function App() {
   useEffect(() => { if (!isOwner && page === 'reports') setPage('dashboard'); }, [isOwner, page]);
 
   const { pets, queue, stock } = state;
+  // หน้าชำระเงินที่เปิดค้าง: เลขคิว/HN ถูกเลื่อนระหว่างนั้นได้ → อ่านเลขล่าสุดจากคิวจริง
+  const payFor = (() => {
+    if (!payForRaw) return null;
+    const live = payForRaw.uid ? queue.find((x) => x.uid === payForRaw.uid) : null;
+    return live ? { ...payForRaw, q: live.q, hn: live.hn } : payForRaw;
+  })();
   const appointments = state.appointments || [];
   const admitted = state.admitted || [];
   const vets = state.vets || VetData.vets;
@@ -614,7 +785,7 @@ function App() {
         pets: s.pets.map((p) => p.hn === adm.hn ? { ...p, visits: [...newVisits, ...p.visits] } : p),
         admitted: (s.admitted || []).filter((a) => a.id !== admId),
         queue: adm.q ? (s.queue || []).map((x) => x.q === adm.q ? { ...x, status: 'done', paid: total, doneDate: todayISO() } : x) : (s.queue || []),
-        receipts: receipt ? [...(s.receipts || []), applyBillEdits({ no: receipt.no, date: todayISO(), type: 'opd', svcType: adm.type || null, petName: adm.petName, ownerName: adm.owner?.name || '-', hn: adm.hn, q: adm.q || '', items: allItems, method: method || 'เงินสด', total, noVat: noVatAmt, ...(deposits.length ? { deposits } : {}) }, billEdits)] : (s.receipts || []),
+        receipts: receipt ? [...(s.receipts || []), applyBillEdits({ uid: receipt.uid, no: receipt.no, date: todayISO(), type: 'opd', svcType: adm.type || null, petName: adm.petName, ownerName: adm.owner?.name || '-', hn: adm.hn, q: adm.q || '', items: allItems, method: method || 'เงินสด', total, noVat: noVatAmt, ...(deposits.length ? { deposits } : {}) }, billEdits)] : (s.receipts || []),
         receiptSeq: con.receiptSeq,
         receiptVoids: con.receiptVoids,
       };
@@ -736,6 +907,7 @@ function App() {
   const baseRef = useRef(null);
   const baseStrRef = useRef(null);   // เก็บ JSON ของฐานไว้ เทียบเร็ว ไม่ต้อง stringify ซ้ำทุกครั้ง
   const savingRef = useRef(false);   // กันเซฟซ้อนกันเอง
+  const triesRef = useRef([]);       // เซฟที่ส่งไปแล้วยังไม่รู้ผล (ดู cloudSave)
   const saveGen = useRef(0);         // +1 ทุกครั้งที่เริ่มเซฟ — ใช้ทิ้งข้อมูลที่ดึงมาก่อนเซฟรอบนั้น
   const setBase = (obj) => { baseRef.current = obj; try { baseStrRef.current = JSON.stringify(obj); } catch (e) { baseStrRef.current = null; } };
 
@@ -770,7 +942,11 @@ function App() {
         const left = (await pendingList()).filter((p) => p.owner !== TAB_ID);
         for (const p of left) {
           if (Date.now() - p.at < PENDING_MAX_MS) {
-            try { src = mergeState(p.base, p.state, src); console.log('[SB] กู้งานที่ยังไม่ได้บันทึกจากรอบก่อน ✓'); } catch (e) { console.warn('[SB] กู้งานค้างไม่ได้:', e.message); }
+            try {
+              // รอบเซฟที่ส่งไปก่อนปิดหน้า เข้าคลาวด์ไปแล้ว → เริ่มจากตรงนั้น ไม่ทำซ้ำ
+              src = pullState(p.base, p.state, src, p.tries, p.owner);
+              console.log('[SB] กู้งานที่ยังไม่ได้บันทึกจากรอบก่อน ✓');
+            } catch (e) { console.warn('[SB] กู้งานค้างไม่ได้:', e.message); }
           }
         }
         if (stop) return;
@@ -824,7 +1000,7 @@ function App() {
       if (!savingRef.current) { pendingClear(); setSyncState('ok'); }
       return;
     }
-    pendingSave(baseRef.current || bootRef.current, state);
+    pendingSave(baseRef.current || bootRef.current, state, triesRef.current);
     setSyncState((v) => (v === 'error' ? v : 'saving'));
     const run = async () => {
       if (savingRef.current) { sbSaveTimer = setTimeout(run, 800); return; } // มีเซฟค้างอยู่ → เลื่อนไปก่อน
@@ -833,9 +1009,19 @@ function App() {
       const saveStartedAt = Date.now();
       let res;
       // ทุกทางต้องปลด savingRef — ถ้าค้าง true (เน็ตหลุด/เครื่องหลับกลางคัน) จะไม่เซฟอีกเลยจนกว่าจะรีเฟรช
-      try { res = await _withTimeout(cloudSave(supa, lastSyncedAt.current, baseRef.current || {}, mine), 90000); }
+      try {
+        res = await _withTimeout(cloudSave(supa, lastSyncedAt.current, baseRef.current || {}, mine,
+          { tries: triesRef.current, onTry: () => pendingSave(baseRef.current || bootRef.current, stateRef.current, triesRef.current) }), 90000);
+      }
       catch (e) { res = { ok: false, error: e }; }
       savingRef.current = false;
+      if (res.landed) {   // เซฟรอบก่อนที่นึกว่าล้มเหลว จริงๆ เข้าคลาวด์แล้ว → ตั้งฐานตามนั้น แล้วค่อยส่งเฉพาะของใหม่
+        const l = res.landed; triesRef.current = [];
+        lastSyncedAt.current = null; setBase(l.state);
+        commit((cur) => { try { return rebaseState(l.mine, cur, l.state, l.remaps); } catch (e) { return cur; } });
+        clearTimeout(sbSaveTimer); sbSaveTimer = setTimeout(run, 100);
+        return;
+      }
       if (!res.ok) {
         console.error('[SB] save error:', res.error && res.error.message);
         setSyncState('error');
@@ -844,20 +1030,16 @@ function App() {
       }
       // กู้จากไฟล์สำรองขึ้นคลาวด์แล้ว → เปิดตัวกันใบเสร็จหายกลับ (เฉพาะรอบเซฟที่เริ่มหลังกดกู้ — รอบที่ค้างอยู่ก่อนหน้าไม่นับ)
       if (_allowReceiptDrop && saveStartedAt > _importAt) _allowReceiptDrop = false;
-      lastSyncedAt.current = res.ts;
+      lastSyncedAt.current = res.ts; triesRef.current = [];
       setBase(res.state);
       // เอาผลที่อยู่บนคลาวด์มาแสดง — แต่ห้ามทับสิ่งที่ผู้ใช้กดระหว่างเซฟ (การเซฟใช้เวลาหลายวินาที)
       // เดิม setState(res.state) ตรงๆ → กดจบเคสระหว่างเซฟแล้วคิวเด้งกลับ "กำลังตรวจ" ใบเสร็จหาย ไม่เหลือร่องรอย (ลีโอ Q3466, 27 ธ.ค. 69)
       // ต้อง merge เสมอ: ฐาน = ที่ส่งไปเซฟ · ของเรา = หน้าจอตอนนี้ · ของเขา = ผลบนคลาวด์
-      commit((cur) => {
-        if (cur === mine) return res.state;
-        if (res.state === mine) return cur;
-        try { return mergeState(mine, cur, res.state); } catch (e) { console.error('[SB] rebase error:', e.message); return cur; }
-      });
+      commit((cur) => { try { return rebaseState(mine, cur, res.state, res.remaps); } catch (e) { console.error('[SB] rebase error:', e.message); return cur; } });
       const clean = stateRef.current === res.state;
       if (clean) pendingClear();
       setSyncState(clean ? 'ok' : 'saving');   // ไม่ clean = มีของที่กดระหว่างเซฟ รอบถัดไปจะเซฟต่อเอง
-      console.log(res.state === mine ? '[SB] saved to Supabase ✓' : '[SB] saved + merged changes from another device ✓');
+      console.log('[SB] saved to Supabase ✓');
     };
     sbSaveTimer = setTimeout(run, 2000);
   }, [state]);
@@ -891,7 +1073,8 @@ function App() {
           if (savingRef.current || gen !== saveGen.current || full.updated_at === lastSyncedAt.current) return;
           commit((cur) => {
             let next;
-            try { next = mergeState(baseRef.current || cur, cur, full.data); } catch (e) { next = full.data; }
+            try { next = pullState(baseRef.current || cur, cur, full.data, triesRef.current, TAB_ID); } catch (e) { console.error('[SB] merge error:', e.message); return cur; }
+            triesRef.current = [];
             setBase(full.data);                        // ฐานใหม่ = เวอร์ชันคลาวด์ที่เพิ่ง merge ด้วย
             lastSyncedAt.current = full.updated_at || lastSyncedAt.current;
             try { if (JSON.stringify(cur) === JSON.stringify(next)) return cur; } catch (e) {}
@@ -1021,10 +1204,10 @@ function App() {
     const pool = (receiptVoids[year] || []);
     if (pool.length) {
       const seq = Math.min(...pool);
-      return { no: `RCP-${year}-${String(seq).padStart(5, '0')}`, year, seq, fromPool: true };
+      return { no: `RCP-${year}-${String(seq).padStart(5, '0')}`, year, seq, fromPool: true, uid: _uid() };
     }
     const next = (receiptSeq[year] || 0) + 1;
-    return { no: `RCP-${year}-${String(next).padStart(5, '0')}`, year, seq: next, fromPool: false };
+    return { no: `RCP-${year}-${String(next).padStart(5, '0')}`, year, seq: next, fromPool: false, uid: _uid() };
   };
   // คำนวณ receiptSeq/receiptVoids ใหม่หลังใช้เลขใบเสร็จ 1 ใบ (เรียกภายใน setState ด้วย state ล่าสุด s)
   const consumeReceipt = (r, s) => {
@@ -1114,7 +1297,7 @@ function App() {
             con = consumeReceipt(spareReceipt, s);
             issuedNo = spareReceipt.no;
             receipts = [...receipts, {
-              no: spareReceipt.no, date: sync.newDate || sync.oldDate, type: 'opd', svcType: qItem.type || null,
+              uid: spareReceipt.uid, no: spareReceipt.no, date: sync.newDate || sync.oldDate, type: 'opd', svcType: qItem.type || null,
               petName: updatedPet.name, ownerName: (updatedPet.owner && updatedPet.owner.name) || '-',
               hn: sync.hn, q: sync.q, items: rItems, method: 'เงินสด', total,
               noVat: rItems.filter((c) => c[4] === 'shop').reduce((sum, c) => sum + c[1] * c[2], 0),
@@ -1199,7 +1382,7 @@ function App() {
       const open = (queue || []).filter((x) => x.hn === hn && ['wait', 'exam', 'cashier'].includes(x.status));
       if (open.length) { setDupWalkIn({ payload, open: open[open.length - 1] }); return; }
     }
-    let newPets = pets;
+    let newPet = null;
     if (!hn) {
       const f = payload.newPet;
       hn = nextHN(); isNew = true; petName = f.pet; species = f.species;
@@ -1212,18 +1395,18 @@ function App() {
       const ko = payload.keepOwner;
       const cp = ko ? { phone: ko.phone, altPhones: Array.isArray(ko.altPhones) ? ko.altPhones : [] } : cleanOwnerPhones(f.phone, f.altPhones);
       const ownerObj = { name: ko ? ko.name : f.owner, phone: cp.phone || '-', ...(cp.altPhones.length ? { altPhones: cp.altPhones } : {}) };
-      newPets = [...pets, {
-        hn, name: f.pet, species: f.species, breed: '-', sex: f.sex,
+      newPet = {
+        uid: _uid(), hn, name: f.pet, species: f.species, breed: '-', sex: f.sex,
         birth: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`, color: '-',
         weight: parseFloat(f.weight) || null, sterilized: null,
         owner: ownerObj, allergies: [], visits: []
-      }];
+      };
     } else {
       const p = pets.find((x) => x.hn === hn);
       petName = p.name; species = p.species;
     }
-    const entry = { q: nextQ(), hn, petName, species, type: payload.type, status: 'wait', time: timeNow(), cc: payload.cc, isNew };
-    setState((s) => ({ ...s, pets: newPets, queue: [...s.queue, entry], appointments: markApptArrived(s.appointments, hn) }));
+    const entry = { uid: _uid(), q: nextQ(), hn, petName, species, type: payload.type, status: 'wait', time: timeNow(), cc: payload.cc, isNew };
+    setState((s) => ({ ...s, pets: newPet ? [...s.pets, newPet] : s.pets, queue: [...s.queue, entry], appointments: markApptArrived(s.appointments, hn) }));
     pushToast(`ออกบัตรคิว ${entry.q} — ${petName} เรียบร้อย`);
   };
 
@@ -1251,7 +1434,7 @@ function App() {
 
   const openCase = (item) => {
     if (item.status === 'wait') moveQ(item.q, 'exam');
-    setCaseCtx({ hn: item.hn, q: item.q });
+    setCaseCtx({ hn: item.hn, q: item.q, quid: item.uid });
     setPage('case');
   };
   const openAdmittedCase = (adm) => {
@@ -1264,7 +1447,7 @@ function App() {
     const active = (queue || []).filter((x) => x.hn === hn && ['wait', 'exam', 'cashier'].includes(x.status));
     const qi = active.length ? active[active.length - 1] : null;
     if (qi && qi.status === 'wait') moveQ(qi.q, 'exam');
-    setCaseCtx({ hn, q: qi ? qi.q : null });
+    setCaseCtx({ hn, q: qi ? qi.q : null, quid: qi && qi.uid, puid: (pets.find((p) => p.hn === hn) || {}).uid });
     setPage('case');
   };
 
@@ -1451,7 +1634,7 @@ function App() {
         newQueue = queueItem?.q ? newQueue.map((x) => x.q === queueItem.q ? { ..._noDraft(x), status: 'done', paid: 0, doneDate: todayISO() } : x) : newQueue;
       } else if (status === 'paid') {
         con = consumeReceipt(receipt, s);
-        newReceipts = [...newReceipts, applyBillEdits({ no: receipt.no, date: todayISO(), type: 'opd', svcType: queueItem?.type || null, petName: updatedPet.name, ownerName: updatedPet.owner.name, hn: updatedPet.hn, q: queueItem?.q || '', items: receiptItems, method: payMethod || 'เงินสด', total, noVat: noVatAmt }, billEdits)];
+        newReceipts = [...newReceipts, applyBillEdits({ uid: receipt.uid, no: receipt.no, date: todayISO(), type: 'opd', svcType: queueItem?.type || null, petName: updatedPet.name, ownerName: updatedPet.owner.name, hn: updatedPet.hn, q: queueItem?.q || '', items: receiptItems, method: payMethod || 'เงินสด', total, noVat: noVatAmt }, billEdits)];
         newQueue = queueItem?.q ? newQueue.map((x) => x.q === queueItem.q ? { ..._noDraft(x), status: 'done', paid: total, doneDate: todayISO() } : x) : newQueue;
         // ตัดสต็อก: รายการเพ็ทช้อป (origin='shop') ตัดจากคลังเพ็ทช้อป, ที่เหลือตัดจากคลังคลินิก
         [newStock] = deductStock(newStock, charges.filter((c) => c[3] && c[4] !== 'shop').map((c) => ({ stockId: c[3], qty: c[1] })));
@@ -1500,7 +1683,7 @@ function App() {
         shopStock: newShopStock,
         queue: s.queue.map((x) => x.q === payFor.q ? { ..._noDraft(x), status: 'done', paid: noCharge ? 0 : total, doneDate: todayISO() } : x),
         receipts: noCharge ? (s.receipts || []) : [...(s.receipts || []), applyBillEdits({
-          no, date: todayISO(), type: 'opd',
+          uid: receipt.uid, no, date: todayISO(), type: 'opd',
           petName: payFor.petName, ownerName: petObj.owner?.name || '-',
           hn: payFor.hn, q: payFor.q,
           items: charges.map((c) => [c[0], c[1], c[2], c[3] || null, c[4] || null]),
@@ -1520,15 +1703,15 @@ function App() {
 
   const shopCheckout = (cart, method, total, billEdits) => {
     const charges = cart.map((c) => ({ stockId: c.id, qty: c.qty }));
-    const [newShopStock, deducted] = deductStock(shopStock, charges);
+    const [, deducted] = deductStock(shopStock, charges);   // นับไว้แสดงข้อความ
     const receipt = nextReceiptNo();
     const { no } = receipt;
     setState((s) => {
       const con = consumeReceipt(receipt, s);
       return {
-        ...s, shopStock: newShopStock,
+        ...s, shopStock: deductStock(s.shopStock || s.stock || [], charges)[0],   // จาก state ล่าสุด กันทับของที่เพิ่งซิงก์เข้ามา
         receipts: [...(s.receipts || []), applyBillEdits({
-          no, date: todayISO(), type: 'shop',
+          uid: receipt.uid, no, date: todayISO(), type: 'shop',
           petName: '-', ownerName: '-', items: cart.map((c) => [c.name, c.qty, c.price, c.id || null, 'shop']),
           method, total
         }, billEdits)],
@@ -1636,7 +1819,7 @@ function App() {
         while (pool.length && num == null) { const c = pool.shift(); if (!used.has(_fmtNo(year, c))) num = c; }
         if (num == null) { do { seq += 1; } while (used.has(_fmtNo(year, seq))); num = seq; }
         const no = _fmtNo(year, num); used.add(no);
-        return { no, date: o.date, type: 'opd', svcType: o.svcType, petName: o.petName, ownerName: o.ownerName, hn: o.hn, q: o.q,
+        return { uid: 'orphan-' + o.q, no, date: o.date, type: 'opd', svcType: o.svcType, petName: o.petName, ownerName: o.ownerName, hn: o.hn, q: o.q,
           items: o.items, method: 'เงินสด', total: o.paid, noVat: o.items.filter((c) => c[4] === 'shop').reduce((t, c) => t + c[1] * c[2], 0), restoredAt: todayISO() };
       });
       return { ...s, receipts: [...(s.receipts || []), ...add], receiptSeq: { ...(s.receiptSeq || {}), [year]: seq }, receiptVoids: { ...(s.receiptVoids || {}), [year]: pool } };
@@ -1678,12 +1861,14 @@ function App() {
   { id: 'tax', label: 'เอกสารภาษี', icon: 'doc' }];
 
   const titles = { dashboard: 'หน้า OPD — คิววันนี้', case: 'บันทึกตรวจรักษา', shop: 'เพ็ทช้อป (POS)', stock: 'สต็อกสินค้า', reports: 'สรุปรายรับ & วิเคราะห์', appointments: 'นัดหมาย', history: 'ประวัติรายวัน', tax: 'เอกสารภาษี' };
-  const casePet = caseCtx ? pets.find((p) => p.hn === caseCtx.hn) : null;
+  // เลข HN/คิวอาจถูกเลื่อนระหว่างเปิดเคสอยู่ (ชนกับอีกเครื่อง) → ตามด้วย uid ไม่ใช่เลข ไม่งั้นหน้าเคสสลับเป็นตัวอื่น
   const caseQItem = caseCtx
     ? (caseCtx.admItem
         ? { ...(admitted.find((a) => a.id === caseCtx.admItem.id) || caseCtx.admItem), status: 'admitted' }
-        : (caseCtx.q ? queue.find((x) => x.q === caseCtx.q) : null))
+        : caseCtx.quid ? queue.find((x) => x.uid === caseCtx.quid) : (caseCtx.q ? queue.find((x) => x.q === caseCtx.q) : null))
     : null;
+  const caseHn = caseCtx ? ((caseQItem && caseQItem.hn) || caseCtx.hn) : null;
+  const casePet = caseCtx ? ((!caseQItem && caseCtx.puid && pets.find((p) => p.uid === caseCtx.puid)) || pets.find((p) => p.hn === caseHn)) : null;
   const lowCount = stock.filter((s) => s.qty <= s.min).length;
 
   return (
