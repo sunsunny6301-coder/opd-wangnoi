@@ -36,6 +36,8 @@ function _same(a, b) { return a === b || JSON.stringify(a) === JSON.stringify(b)
 // ตัวระบุถาวรของสิ่งที่สร้างใหม่ (สัตว์/คิว/ใบเสร็จ) — HN/เลขคิว/เลขใบเสร็จ สองเครื่องออกพร้อมกันได้เลขเดียวกัน จึงใช้แยกว่าใครเป็นใครไม่ได้
 const TAB_ID = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 let _uidN = 0;
+// ใบเสร็จของคิวหนึ่งมี uid เดียวเสมอ ไม่ว่าเครื่องไหนกดจบ → สองเครื่องกดจบเคสเดียวกัน จะเหลือใบเดียว
+const _finUid = (qItem) => (qItem && qItem.q ? 'fin-' + (qItem.uid || `${qItem.q}-${qItem.hn || ''}`) : _uid());
 const _uid = () => `${TAB_ID}-${(++_uidN).toString(36)}`;
 // key ซ้ำใน array เดียวกัน (เช่นประวัติไม่มีเลขคิว 2 รายการวันเดียวกัน) → ต่อท้ายลำดับ ไม่ให้ทับกันเหลืออันเดียว
 function _keyed(arr, keyFn) {
@@ -55,7 +57,7 @@ function mergeArrayById(base, mine, theirs, keyFn, mergeItem) {
       if (mi === ti || (bi && _same(mi, bi))) out.push(ti);
       else if (bi && _same(ti, bi)) out.push(mi);
       else if (mergeItem !== mergeStock && _same(mi, ti)) out.push(ti);   // สต็อก: สองเครื่องขายเท่ากันพอดี ค่าเหมือนกันแต่ต้องหักทั้งคู่
-      else out.push(mergeItem ? mergeItem(bi, mi, ti) : bi ? merge3obj(bi, mi, ti) : mi);
+      else out.push(mergeItem ? mergeItem(bi, mi, ti) : bi ? merge3obj(bi, mi, ti) : ti);   // ไม่มีฐาน (สร้างพร้อมกันทั้งคู่) → ของที่ขึ้นคลาวด์ก่อน
     } else if (!bi || !_same(mi || ti, bi)) out.push(mi || ti);
   });
   return out;
@@ -66,12 +68,30 @@ function mergeStock(b, m, t) {
   if (b) { const q = (Number(t.qty) || 0) + (Number(m.qty) || 0) - (Number(b.qty) || 0); if (isFinite(q)) out.qty = Math.max(0, q); }
   return out;
 }
+// ใบเสร็จแก้พร้อมกันสองเครื่อง: รายการ/ยอด/VAT ต้องมาจากฝ่ายเดียวกันทั้งชุด ไม่งั้นยอดไม่ตรงรายการ
+const _MONEY = ['items', 'total', 'noVat', 'vatMode'];
+function mergeRcpt(b, m, t) {
+  const out = merge3obj(b, m, t);
+  const src = _MONEY.some((k) => !_same(m[k], b[k])) ? m : t;
+  _MONEY.forEach((k) => { if (src[k] === undefined) delete out[k]; else out[k] = src[k]; });
+  return out;
+}
+// จำนวนที่ใบเสร็จใบนี้ตัดจากคลัง { 'c|stockId': n, 's|stockId': n }
+function _rcptUse(r, sign, acc) {
+  ((r && r.items) || []).forEach((c) => { if (Array.isArray(c) && c[3]) { const k = (c[4] === 'shop' ? 's|' : 'c|') + c[3]; acc[k] = (acc[k] || 0) + sign * (Number(c[1]) || 1); } });
+}
+// ชื่อหมอ/ผู้ช่วย: รวมแบบ 3-way — เดิมรวมแบบ union ลบชื่อแล้วเครื่องอื่นเติมกลับมาตลอด
+function _mergeNames(b, m, t) {
+  if (!m && !t) return undefined;
+  const bs = new Set(b || []), ms = new Set(m || t), ts = new Set(t || m);
+  return [...new Set([...ts, ...ms])].filter((n) => (ms.has(n) && ts.has(n)) || !bs.has(n));
+}
 // คิว: แก้พร้อมกันคนละ field → รวม · สถานะชนกัน → เอาขั้นที่ไปไกลกว่า (จบแล้วต้องไม่เด้งกลับ)
 const _Q_RANK = { wait: 0, exam: 1, cashier: 2, admitted: 3, done: 4 };
 function mergeQueueItem(b, m, t) {
   const out = merge3obj(b, m, t);
-  if (m.status !== t.status && (!b || (m.status !== b.status && t.status !== b.status))) {
-    const win = (_Q_RANK[t.status] || 0) > (_Q_RANK[m.status] || 0) ? t : m;
+  if (!b || (m.status !== b.status && t.status !== b.status)) {   // เปลี่ยนทั้งคู่ · ขั้นเท่ากัน (จบทั้งสองเครื่อง) → ของที่ขึ้นคลาวด์ก่อน ให้ตรงกับใบเสร็จที่เก็บไว้
+    const win = (_Q_RANK[t.status] || 0) >= (_Q_RANK[m.status] || 0) ? t : m;
     ['status', 'paid', 'doneDate', 'charges'].forEach((k) => { if (win[k] === undefined) delete out[k]; else out[k] = win[k]; });
   }
   return out.status === 'done' && out.draft && !out.draft.onDone ? _noDraft(out) : out;
@@ -83,9 +103,11 @@ function mergePet(b, m, t) {
     .sort((a, x) => (a.date < x.date ? 1 : a.date > x.date ? -1 : 0));   // ล่าสุดอยู่บนสุดเสมอ (กัน visit ที่ merge มาจมท้าย)
   return { ...merge3obj(b, m, t), visits };
 }
+const _dailyKey = (r) => r.rid || _canon(r);
 function mergeAdmitted(b, m, t) {
   return { ...merge3obj(b, m, t),
-    dailyRecords: mergeArrayById((b && b.dailyRecords) || [], m.dailyRecords || [], t.dailyRecords || [], (r) => `${r.date}|${(r.charges || []).length}|${r.note || ''}|${(r.cc || '')}`),
+    // rid = ตัวระบุของบันทึกแต่ละอัน · ของเก่าไม่มี → ใช้เนื้อหาทั้งอัน (เดิมใช้วันที่+จำนวนรายการ สองเครื่องลงคนละอย่างแต่จำนวนเท่ากัน หายไปหนึ่ง)
+    dailyRecords: mergeArrayById((b && b.dailyRecords) || [], m.dailyRecords || [], t.dailyRecords || [], _dailyKey),
     payments: mergeArrayById((b && b.payments) || [], m.payments || [], t.payments || [], (p) => p.id),
   };
 }
@@ -104,7 +126,6 @@ function _mergeVoids3(b, m, t) {
   });
   return out;
 }
-function _union(a, b) { return [...new Set([...(a || []), ...(b || [])])]; }
 // ซ่อมอัตโนมัติ: คิวที่ "ออกใบเสร็จแล้ว" ต้องเป็นสถานะเสร็จแล้วเสมอ
 // กันกรณีเครื่องที่ยังรันโค้ดเก่า/ข้อมูลเก่า ไป revert สถานะกลับเป็นกำลังตรวจ
 // → พนักงานเห็นการ์ดไม่หาย เลยกดจบซ้ำ กลายเป็นใบเสร็จซ้ำ/เก็บเงินซ้ำ
@@ -162,7 +183,7 @@ function mergeReceipts(base, mine, theirs, voids, seqIn) {
   nos.forEach((no) => {
     const m = mi[no], t = ti[no], b = bi[no];
     if (m && t) {
-      if (_sameRcpt(m, t, b)) kept.push(_same(m, t) ? t : !b ? m : _same(m, b) ? t : _same(t, b) ? m : merge3obj(b, m, t)); // ใบเดียวกัน → 3-way
+      if (_sameRcpt(m, t, b)) kept.push(_same(m, t) || !b ? t : _same(m, b) ? t : _same(t, b) ? m : mergeRcpt(b, m, t)); // ใบเดียวกัน → 3-way
       // เลขเดียวกันแต่คนละเคส และฝ่ายหนึ่งยังเหมือนฐาน = อีกฝ่ายยกเลิกแล้วใช้เลขซ้ำ (หรือแก้วันที่ในใบ) → เอาฝ่ายที่เปลี่ยน
       // ไม่งั้นใบที่ยกเลิกไปแล้วจะฟื้นกลับมาเป็นบิลซ้ำเลขใหม่
       else if (_sameRcpt(b, t, true)) kept.push(m);
@@ -286,7 +307,8 @@ function _rcptMap(base, M, T) {
   (M.receipts || []).forEach((r) => {
     if (!r || !r.no || (b[r.no] && _sameRcpt(b[r.no], r, true))) return;
     const id = { no: r.no, uid: r.uid, key: `${r.hn}|${r.q || ''}|${r.type || 'opd'}` };
-    const dup = r.uid && tu[r.uid];
+    let dup = r.uid && tu[r.uid];
+    if (dup && b[dup.no] && _sameRcpt(b[dup.no], dup, true)) dup = null;   // ใบเดิมของคิวนี้ที่เรายกเลิกแล้วออกใหม่ ไม่ใช่ใบเดียวกัน
     if (dup) { if (dup.no !== r.no) out.push({ ...id, to: dup.no }); return; }
     const ti = t[r.no];
     if (!ti || _sameRcpt(r, ti) || (b[r.no] && _sameRcpt(b[r.no], ti, true))) return;
@@ -373,16 +395,44 @@ function mergeState(base, mine, theirs, remaps) {
   const activeNos = new Set(mergedReceipts.map((r) => r.no));
   const voidsClean = {};
   Object.keys(voidsMerged).forEach((y) => { voidsClean[y] = (voidsMerged[y] || []).filter((sq) => !activeNos.has(_fmtNo(y, sq))); });
+  // เลขที่เราออกไว้แต่ไม่ได้ใช้ (ใบนั้นไปใช้เลขของอีกเครื่อง) → คืนเข้า pool ไม่ให้เลขเว้นช่วง
+  map.rc.forEach((e) => { const { year, seq: n } = _parseNo(e.no); if (!activeNos.has(e.no)) voidsClean[year] = [...new Set([...(voidsClean[year] || []), n])].sort((a, b) => a - b); });
   const mergedPets = mergeArrayById(base.pets, M.pets, T.pets, (p) => p.hn, mergePet);
-  const mergedAdmitted = mergeArrayById(base.admitted, M.admitted, T.admitted, (a) => a.id, mergeAdmitted);
+  // จำหน่ายไปแล้วที่เครื่องหนึ่ง แต่อีกเครื่องเพิ่งลงบันทึก/รับมัดจำเพิ่ม → เหลือเคสไว้เฉพาะส่วนที่ยังไม่ได้คิดเงิน (ไม่งั้นจำหน่ายซ้ำ = เก็บเงินซ้ำ)
+  const inM = _indexBy(M.admitted, (a) => a.id), inT = _indexBy(T.admitted, (a) => a.id), inB = _indexBy(base.admitted, (a) => a.id);
+  const mergedAdmitted = mergeArrayById(base.admitted, M.admitted, T.admitted, (a) => a.id, mergeAdmitted).map((a) => {
+    const b = inB[a.id];
+    if (!b || (inM[a.id] && inT[a.id])) return a;
+    const gone = inM[a.id] ? T : M;
+    if (!mergedReceipts.some((r) => r.admId === a.id) && !(a.q && (gone.queue || []).some((x) => x.q === a.q && x.status === 'done'))) return a;
+    const recs = new Set((b.dailyRecords || []).map(_dailyKey)), pays = new Set((b.payments || []).map((p) => p.id));
+    const dailyRecords = (a.dailyRecords || []).filter((r) => !recs.has(_dailyKey(r))), payments = (a.payments || []).filter((p) => !pays.has(p.id));
+    return dailyRecords.length || payments.length ? { ...a, dailyRecords, payments, late: true, note: `⚠️ บันทึกเพิ่มหลังจำหน่าย${a.note ? ' · ' + a.note : ''}` } : null;
+  }).filter(Boolean);
   // อีกเครื่องลบสัตว์ (ยกเลิกคิวลูกค้าใหม่) แต่เรายังมีงานของตัวนั้นค้างอยู่ → คืนสัตว์ ไม่ให้คิวลอยไม่มีเจ้าของ
-  const mergedQueue = healQueue(mergeArrayById(base.queue, M.queue, T.queue, (q) => q.q, mergeQueueItem), mergedReceipts);
+  // ยอดบนการ์ดคิว = ยอดใบเสร็จของคิวนั้น · แก้เฉพาะตัวที่เดิมตรงอยู่แล้วแต่รวมกันแล้วเพี้ยน (ไม่ไปยุ่งข้อมูลเก่า)
+  const sumQ = (l) => { const o = {}; (l || []).forEach((r) => { if (r.q && (r.type || 'opd') === 'opd') o[r.q] = (o[r.q] || 0) + (Number(r.total) || 0); }); return o; };
+  const sF = sumQ(mergedReceipts), sM = sumQ(M.receipts), sT = sumQ(T.receipts), qM = _indexBy(M.queue, (x) => x.q), qT = _indexBy(T.queue, (x) => x.q);
+  const okIn = (x, sums) => !!x && x.status === 'done' && (Number(x.paid) || 0) === (sums[x.q] || 0);
+  const mergedQueue = healQueue(mergeArrayById(base.queue, M.queue, T.queue, (q) => q.q, mergeQueueItem), mergedReceipts).map((x) =>
+    (x.status === 'done' && sF[x.q] != null && (Number(x.paid) || 0) !== sF[x.q] && (okIn(qM[x.q], sM) || okIn(qT[x.q], sT)) ? { ...x, paid: sF[x.q] } : x));
   const haveHn = new Set(mergedPets.map((p) => p.hn));
   [...mergedQueue, ...mergedAdmitted].forEach((x) => {
     if (!x.hn || haveHn.has(x.hn)) return;
     const p = [M, T, base].map((l) => (l.pets || []).find((y) => y.hn === x.hn)).find(Boolean);
     if (p) { mergedPets.push(p); haveHn.add(p.hn); }
   });
+  // ใบเสร็จใบเดียวกันถูกออก/แก้ทั้งสองเครื่อง: เก็บผลเดียว แต่สต็อกถูกหักไปแล้วทั้งคู่ → คืนส่วนที่ไม่ได้ใช้
+  const over = {}, bR = _indexBy(base.receipts, (r) => r.no), tR = _indexBy(T.receipts, (r) => r.no), fR = _indexBy(mergedReceipts, (r) => r.no); let twice = null;
+  (M.receipts || []).forEach((m) => {
+    const t = tR[m.no], f = fR[m.no]; if (!t || !f || m === t || !_sameRcpt(m, t, bR[m.no])) return;
+    const b = _sameRcpt(bR[m.no], m, true) ? bR[m.no] : null;
+    if (b && (_same(m, b) || _same(t, b))) return;
+    [[m, 1], [t, 1], [b, -1], [f, -1]].forEach(([r, sg]) => _rcptUse(r, sg, over));
+    if (!b && !_same(m, t)) twice = f;
+  });
+  const giveBack = (l, p) => (Object.keys(over).some((k) => over[k] && k.startsWith(p)) ? l.map((x) => (over[p + x.id] ? { ...x, qty: Math.max(0, (Number(x.qty) || 0) + over[p + x.id]) } : x)) : l);
+  if (twice && typeof window !== 'undefined') setTimeout(() => { try { window.dispatchEvent(new CustomEvent('opd-double-finish', { detail: twice })); } catch (e) {} }, 0);
   const res = {
     ...merge3obj(base, M, T),   // scalar/ตั้งค่า: เราไม่แก้ → เอาของเขา (กัน revert)
     _saves: { ...(M._saves || {}), ...(T._saves || {}) },
@@ -392,12 +442,13 @@ function mergeState(base, mine, theirs, remaps) {
     receipts: mergedReceipts,
     appointments: healAppointments(mergeArrayById(base.appointments, M.appointments, T.appointments, (a) => a.id), mergedPets, todayISO(), mergedAdmitted),
     admitted: mergedAdmitted,
-    stock: mergeArrayById(base.stock, M.stock, T.stock, (s) => s.id, mergeStock),
-    shopStock: mergeArrayById(base.shopStock, M.shopStock, T.shopStock, (s) => s.id, mergeStock),
+    stock: giveBack(mergeArrayById(base.stock, M.stock, T.stock, (s) => s.id, mergeStock), 'c|'),
+    shopStock: giveBack(mergeArrayById(base.shopStock, M.shopStock, T.shopStock, (s) => s.id, mergeStock), 's|'),
     services: mergeArrayById(base.services, M.services, T.services, (s) => s.id),
     chargeSets: mergeArrayById(base.chargeSets, M.chargeSets, T.chargeSets, (x) => x.id),
-    vets: _union(T.vets, M.vets),
-    assistants: _union(T.assistants, M.assistants),
+    vets: _mergeNames(base.vets, M.vets, T.vets),
+    assistants: _mergeNames(base.assistants, M.assistants, T.assistants),
+    ...(M.notePresets && T.notePresets ? { notePresets: merge3obj(base.notePresets, M.notePresets, T.notePresets) } : {}),
     receiptSeq: mr.seq,
     receiptVoids: voidsClean,
   };
@@ -405,7 +456,7 @@ function mergeState(base, mine, theirs, remaps) {
   [...Object.keys(T), ...Object.keys(res)].forEach((k) => { if (res[k] !== undefined) out[k] = _same(res[k], T[k]) ? T[k] : res[k]; });
   return out;
 }
-if (typeof window !== 'undefined') window.__mergeState = mergeState;
+if (typeof window !== 'undefined') { window.__mergeState = mergeState; window.opdUid = _uid; window.opdSame = _same; }
 
 // ════════ เซฟขึ้นคลาวด์แบบกันชน (optimistic lock) ════════
 // เขียนทับได้เฉพาะเมื่อ updated_at บนคลาวด์ยังตรงกับที่เรารู้ (expectedTs) — ถ้ามีเครื่องอื่นเขียนแซง
@@ -719,7 +770,7 @@ function App() {
     const p = pets.find((x) => x.hn === petHn);
     // ข้อมูลที่คีย์ไว้ตอนกดแอดมิด → เก็บเป็น "บันทึกวันแรก" (ไม่ให้หาย) ถ้ามีเนื้อหาจริง
     const hasContent = firstRec && ((firstRec.charges && firstRec.charges.length) || firstRec.cc || firstRec.pe || firstRec.dx || firstRec.plan || firstRec.weight || (firstRec.media && firstRec.media.length));
-    const dailyRecords = hasContent ? [{ ...firstRec, date: firstRec.date || todayISO() }] : [];
+    const dailyRecords = hasContent ? [{ rid: _uid(), ...firstRec, date: firstRec.date || todayISO() }] : [];
     setState((s) => ({
       ...s,
       admitted: [...(s.admitted || []), { id: 'adm' + Date.now(), hn: petHn, q: qNo || null, petName: p?.name, species: p?.species, owner: p?.owner, admittedDate: todayISO(), type, note, dailyRecords, payments: [] }],
@@ -739,6 +790,7 @@ function App() {
     setState((s) => ({ ...s, admitted: (s.admitted || []).map((a) => a.id === admId ? { ...a, payments: (a.payments || []).filter((x) => x.id !== payId) } : a) }));
   };
   const updateAdmitted = (admId, data) => {
+    if (!(stateRef.current.admitted || []).some((a) => a.id === admId)) { pushToast('⚠️ บันทึกไม่ได้ — เคสนี้จำหน่ายไปแล้วจากอีกเครื่อง'); return false; }
     setState((s) => ({ ...s, admitted: (s.admitted || []).map((a) => a.id === admId ? { ...a, ...data } : a) }));
   };
   const cancelAdmit = (admId) => {
@@ -753,8 +805,8 @@ function App() {
   };
   // จำหน่าย: บันทึกทุกวันที่แอดมิดลงประวัติสัตว์ + ออกใบเสร็จรวม + ปิดคิว
   const dischargeAdmitted = (admId, method, extraRec, paidTotal, billEdits) => {
-    const adm = admitted.find((a) => a.id === admId);
-    if (!adm) return;
+    const adm = (stateRef.current.admitted || []).find((a) => a.id === admId);   // ล่าสุดจริง (อีกเครื่องอาจเพิ่งลงบันทึกเพิ่ม)
+    if (!adm) { pushToast('⚠️ เคสนี้จำหน่ายไปแล้วจากอีกเครื่อง — ไม่ได้ออกใบเสร็จซ้ำ'); return; }
     const records = [...(adm.dailyRecords || []), ...(extraRec ? [extraRec] : [])];
     const newVisits = records.map((r) => ({
       date: r.date, vet: r.vet || vets[0], cc: r.cc || r.note || `แอดมิด (${adm.type})`,
@@ -784,8 +836,8 @@ function App() {
         shopStock: newShopStock,
         pets: s.pets.map((p) => p.hn === adm.hn ? { ...p, visits: [...newVisits, ...p.visits] } : p),
         admitted: (s.admitted || []).filter((a) => a.id !== admId),
-        queue: adm.q ? (s.queue || []).map((x) => x.q === adm.q ? { ...x, status: 'done', paid: total, doneDate: todayISO() } : x) : (s.queue || []),
-        receipts: receipt ? [...(s.receipts || []), applyBillEdits({ uid: receipt.uid, no: receipt.no, date: todayISO(), type: 'opd', svcType: adm.type || null, petName: adm.petName, ownerName: adm.owner?.name || '-', hn: adm.hn, q: adm.q || '', items: allItems, method: method || 'เงินสด', total, noVat: noVatAmt, ...(deposits.length ? { deposits } : {}) }, billEdits)] : (s.receipts || []),
+        queue: adm.q ? (s.queue || []).map((x) => x.q === adm.q ? { ...x, status: 'done', paid: (adm.late ? Number(x.paid) || 0 : 0) + total, doneDate: todayISO() } : x) : (s.queue || []),
+        receipts: receipt ? [...(s.receipts || []), applyBillEdits({ uid: `adm-${admId}${adm.late ? '-late' : ''}`, admId, no: receipt.no, date: todayISO(), type: 'opd', svcType: adm.type || null, petName: adm.petName, ownerName: adm.owner?.name || '-', hn: adm.hn, q: adm.q || '', items: allItems, method: method || 'เงินสด', total, noVat: noVatAmt, ...(deposits.length ? { deposits } : {}) }, billEdits)] : (s.receipts || []),
         receiptSeq: con.receiptSeq,
         receiptVoids: con.receiptVoids,
       };
@@ -819,7 +871,12 @@ function App() {
     const contactChanged = renamed || phoneChanged;
     const syncCopies = petRenamed || speciesChanged || deceasedChanged || contactChanged;
     setState((s) => {
-      const nextPets = s.pets.map((p) => p.hn === updated.hn ? updated : p);
+      const nextPets = s.pets.map((p) => {
+        if (p.hn !== updated.hn) return p;
+        const out = { ...p };
+        Object.keys(updated).forEach((k) => { if (k !== 'visits' && (!prevPet || updated[k] !== prevPet[k])) out[k] = updated[k]; });
+        return out;
+      });
       const nextReceipts = renamed
         ? (s.receipts || []).map((r) => (r.hn === updated.hn && String(r.ownerName || '').trim() === oldName) ? { ...r, ownerName: newName } : r)
         : (s.receipts || []);
@@ -1130,6 +1187,13 @@ function App() {
     return () => window.removeEventListener('opd-receipt-guard', fn);
   }, []);
 
+  // สองเครื่องกดจบเคสเดียวกัน → เหลือใบเดียว (ใบที่ขึ้นคลาวด์ก่อน) · บอกให้ตรวจยอด
+  useEffect(() => {
+    const fn = (e) => { const r = e.detail || {}; pushToast(`⚠️ ${r.petName || ''} ถูกกดจบจาก 2 เครื่องพร้อมกัน — เก็บใบเดียว ${r.no} ${fmtB(r.total)} กรุณาตรวจรายการ`); };
+    window.addEventListener('opd-double-finish', fn);
+    return () => window.removeEventListener('opd-double-finish', fn);
+  }, []);
+
   // สำรองอัตโนมัติ: ทุก 10 นาทีเช็คว่าช่องของวันนี้/ชั่วโมงนี้สำรองแล้วหรือยัง (เครื่องไหนเช็คก่อนเป็นคนสำรอง)
   // สำรอง "ข้อมูลบนคลาวด์ล่าสุดที่เครื่องนี้รู้" (ฐาน) ไม่ใช่ของที่ยังไม่เซฟ · + สำเนาในเครื่องวันละชุด
   const [bkStatus, setBkStatus] = useState(null);
@@ -1230,9 +1294,13 @@ function App() {
     return (queue || []).map((x) => (String(x.q || '') === String(q) && x.status === 'done' && (Number(x.paid) || 0) !== total)
       ? { ...x, paid: total } : x);
   };
-  const cancelReceipt = (no) => {
-    const rcp = (receipts || []).find((r) => r.no === no);
-    if (!rcp) return;
+  // เลขใบเสร็จถูกใช้ซ้ำ/เลื่อนได้ → ref = ใบที่ผู้ใช้เห็นบนจอ ต้องหาใบเดียวกันจริง ไม่ใช่แค่เลขตรง
+  const liveReceipt = (no, ref) => (stateRef.current.receipts || []).find((r) => (!ref ? r.no === no
+    : ref.uid || r.uid ? r.uid === ref.uid : r.no === no && r.hn === ref.hn && (r.q || '') === (ref.q || '')));
+  const cancelReceipt = (no, ref) => {
+    const rcp = liveReceipt(no, ref);
+    if (!rcp) { pushToast(`⚠️ ใบเสร็จ ${no} ถูกยกเลิกหรือเปลี่ยนไปแล้วจากอีกเครื่อง`); return; }
+    no = rcp.no;
     const parts = String(no).split('-');
     const year = parseInt(parts[1], 10) || new Date().getFullYear();
     const seq = parseInt(parts[2], 10) || 0;
@@ -1251,7 +1319,17 @@ function App() {
   // และถ้าเป็นใบเสร็จ OPD ที่ผูกกับเคส → อัปเดต "รายการในประวัติการรักษา" ให้ตรงกับใบเสร็จที่แก้ด้วย
   // แก้ไขประวัติ visit (รวมถึงรายการค่าใช้จ่าย) + ซิงก์กลับใบเสร็จ OPD ที่ผูกกัน (hn|q|วันที่เดิม)
   // sync = { hn, q, oldDate, newDate, items:[ชื่อ,จำนวน,ราคา,stockId,origin] } — ไม่ตัดสต็อกซ้ำ
+  // sync.from/to = ประวัติก่อน/หลังแก้ — หาอันเดิมจากเนื้อหา ไม่ใช่ตำแหน่ง/ตัว object (ซิงก์กับเครื่องอื่นแล้วเป็น object ใหม่)
   const updateVisit = (updatedPet, sync) => {
+    const from = sync && sync.from;
+    const idxOf = (p) => { const l = (p && p.visits) || []; const i = l.indexOf(from); if (i >= 0) return i; return from.q ? l.findIndex((v) => v.q === from.q && v.date === from.date) : l.findIndex((v) => _visitKey(v) === _visitKey(from)); };
+    if (from) {
+      const live = (stateRef.current.pets || []).find((p) => p.hn === updatedPet.hn), i = idxOf(live);
+      if (i < 0) { pushToast('❌ ประวัตินี้เพิ่งถูกแก้หรือลบจากอีกเครื่อง — ยังไม่ได้บันทึก กรุณาปิดแล้วเปิดแก้ใหม่'); return false; }
+      const now = live.visits[i];
+      // ผู้ใช้ไม่ได้แตะรายการ → ใช้รายการล่าสุด (อีกเครื่องอาจเพิ่งแก้) · แตะ → คิดส่วนต่างสต็อกจากของล่าสุด
+      sync = { ...sync, oldDate: now.date, oldItems: norm5(now.items), items: _same(norm5(from.items), norm5(sync.items)) ? norm5(now.items) : sync.items };
+    }
     // นับจำนวนสต็อกที่จะปรับ — คำนวณก่อน setState (updater รันตอน render จึงอ่านค่าหลัง setState ไม่ได้)
     let deducted = 0;
     if (sync && Array.isArray(sync.items)) {
@@ -1262,7 +1340,16 @@ function App() {
     const spareReceipt = nextReceiptNo();
     let issuedNo = null;
     setState((s) => {
-      const pets = (s.pets || []).map((p) => p.hn === updatedPet.hn ? updatedPet : p);
+      const pets = (s.pets || []).map((p) => {
+        if (p.hn !== updatedPet.hn) return p;
+        if (!from) return updatedPet;
+        const i = idxOf(p); if (i < 0) return p;
+        return { ...p, visits: p.visits.map((v, ix) => {
+          if (ix !== i) return v;
+          const out = { ...v }; Object.keys(sync.to).forEach((k) => { if (!_same(sync.to[k], from[k])) out[k] = sync.to[k]; });
+          out.items = sync.items; return out;
+        }) };
+      });
       let receipts = s.receipts || [];
       let stock = s.stock || [], shopStock = s.shopStock || s.stock || [];
       let con = { receiptSeq: s.receiptSeq || {}, receiptVoids: s.receiptVoids || {} };
@@ -1297,7 +1384,7 @@ function App() {
             con = consumeReceipt(spareReceipt, s);
             issuedNo = spareReceipt.no;
             receipts = [...receipts, {
-              uid: spareReceipt.uid, no: spareReceipt.no, date: sync.newDate || sync.oldDate, type: 'opd', svcType: qItem.type || null,
+              uid: _finUid(qItem), no: spareReceipt.no, date: sync.newDate || sync.oldDate, type: 'opd', svcType: qItem.type || null,
               petName: updatedPet.name, ownerName: (updatedPet.owner && updatedPet.owner.name) || '-',
               hn: sync.hn, q: sync.q, items: rItems, method: 'เงินสด', total,
               noVat: rItems.filter((c) => c[4] === 'shop').reduce((sum, c) => sum + c[1] * c[2], 0),
@@ -1311,6 +1398,7 @@ function App() {
     });
     pushToast('บันทึกประวัติแล้ว' + (deducted > 0 ? ` · ปรับสต็อก ${deducted} รายการ` : '')
       + (issuedNo ? ` · ออกใบเสร็จ ${issuedNo} ให้เคสนี้` : ''));
+    return true;
   };
   // normalize รายการ → 5-tuple [ชื่อ,จำนวน,ราคา,stockId,origin]
   const norm5 = (arr) => (arr || []).map((it) => Array.isArray(it)
@@ -1327,7 +1415,10 @@ function App() {
     if (be.vatMode) out.vatMode = be.vatMode;   // โหมด VAT ที่เลือกตอนออกใบเสร็จ (ใช้ตอนพิมพ์ซ้ำ/แก้ใบเสร็จ)
     return out;
   };
-  const updateReceipt = (no, patch) => {
+  const updateReceipt = (no, patch, ref) => {
+    const live = liveReceipt(no, ref);
+    if (!live) { pushToast(`❌ ใบเสร็จ ${no} ถูกยกเลิกหรือเปลี่ยนไปแล้วจากอีกเครื่อง — ไม่ได้บันทึก`); return; }
+    no = live.no;
     // นับจำนวนสต็อกที่จะปรับ — คำนวณก่อน setState (updater รันตอน render)
     let deducted = 0;
     if (Array.isArray(patch.items)) {
@@ -1634,7 +1725,7 @@ function App() {
         newQueue = queueItem?.q ? newQueue.map((x) => x.q === queueItem.q ? { ..._noDraft(x), status: 'done', paid: 0, doneDate: todayISO() } : x) : newQueue;
       } else if (status === 'paid') {
         con = consumeReceipt(receipt, s);
-        newReceipts = [...newReceipts, applyBillEdits({ uid: receipt.uid, no: receipt.no, date: todayISO(), type: 'opd', svcType: queueItem?.type || null, petName: updatedPet.name, ownerName: updatedPet.owner.name, hn: updatedPet.hn, q: queueItem?.q || '', items: receiptItems, method: payMethod || 'เงินสด', total, noVat: noVatAmt }, billEdits)];
+        newReceipts = [...newReceipts, applyBillEdits({ uid: _finUid(queueItem), no: receipt.no, date: todayISO(), type: 'opd', svcType: queueItem?.type || null, petName: updatedPet.name, ownerName: updatedPet.owner.name, hn: updatedPet.hn, q: queueItem?.q || '', items: receiptItems, method: payMethod || 'เงินสด', total, noVat: noVatAmt }, billEdits)];
         newQueue = queueItem?.q ? newQueue.map((x) => x.q === queueItem.q ? { ..._noDraft(x), status: 'done', paid: total, doneDate: todayISO() } : x) : newQueue;
         // ตัดสต็อก: รายการเพ็ทช้อป (origin='shop') ตัดจากคลังเพ็ทช้อป, ที่เหลือตัดจากคลังคลินิก
         [newStock] = deductStock(newStock, charges.filter((c) => c[3] && c[4] !== 'shop').map((c) => ({ stockId: c[3], qty: c[1] })));
@@ -1659,6 +1750,11 @@ function App() {
   };
 
   const payFromBoard = (method, total, billEdits) => {
+    const liveQ = (stateRef.current.queue || []).find((x) => (payFor.uid ? x.uid === payFor.uid : x.q === payFor.q));
+    if (!liveQ || liveQ.status !== 'cashier') {
+      pushToast(`⚠️ ${payFor.petName} ถูก${liveQ && liveQ.status === 'done' ? 'เก็บเงินไปแล้ว' : 'ย้ายออกจากรอชำระ'}จากอีกเครื่อง — ไม่ได้ออกใบเสร็จซ้ำ`);
+      setPayFor(null); return;
+    }
     const petObj = pets.find((p) => p.hn === payFor.hn) || { owner: {} };
     const charges = (payFor.charges || []).map((c) =>
       Array.isArray(c) ? [c[0] || '', Number(c[1]) || 1, Number(c[2]) || 0, c[3] || null, c[4] || null]
@@ -1683,7 +1779,7 @@ function App() {
         shopStock: newShopStock,
         queue: s.queue.map((x) => x.q === payFor.q ? { ..._noDraft(x), status: 'done', paid: noCharge ? 0 : total, doneDate: todayISO() } : x),
         receipts: noCharge ? (s.receipts || []) : [...(s.receipts || []), applyBillEdits({
-          uid: receipt.uid, no, date: todayISO(), type: 'opd',
+          uid: _finUid(payFor), no, date: todayISO(), type: 'opd',
           petName: payFor.petName, ownerName: petObj.owner?.name || '-',
           hn: payFor.hn, q: payFor.q,
           items: charges.map((c) => [c[0], c[1], c[2], c[3] || null, c[4] || null]),
@@ -1738,9 +1834,16 @@ function App() {
     setState((s) => ({ ...s, stock: [...s.stock, { ...item, id: 'st' + Date.now(), emoji: { 'ยา': '💊', 'เวชภัณฑ์': '🩹', 'อาหาร': '🥫', 'ของใช้': '🧸' }[item.cat] || '📦' }] }));
     pushToast(`เพิ่ม "${item.name}" เข้าสต็อกแล้ว`);
   };
-  const updateStockItem = (id, patch) => {
+  // ฟอร์มแก้สินค้าเปิดค้างอยู่ แล้วมีคนขายไประหว่างนั้น → จำนวน = ของล่าสุด + ส่วนที่แก้ในฟอร์ม · ช่องที่ไม่ได้แก้ไม่ทับ
+  const itemPatch = (x, patch, orig) => {
+    if (!orig) return patch;
+    const out = {}; Object.keys(patch).forEach((k) => { if (!_same(patch[k], orig[k])) out[k] = patch[k]; });
+    if ('qty' in out) out.qty = Math.max(0, (Number(x.qty) || 0) + (Number(patch.qty) || 0) - (Number(orig.qty) || 0));
+    return out;
+  };
+  const updateStockItem = (id, patch, orig) => {
     const CAT_EMOJIS = { 'ยา': '💊', 'เวชภัณฑ์': '🩹', 'อาหาร': '🥫', 'ของใช้': '🧸' };
-    setState((s) => ({ ...s, stock: s.stock.map((x) => x.id === id ? { ...x, ...patch, emoji: CAT_EMOJIS[patch.cat] || x.emoji || '📦' } : x) }));
+    setState((s) => ({ ...s, stock: s.stock.map((x) => x.id === id ? { ...x, ...itemPatch(x, patch, orig), emoji: CAT_EMOJIS[patch.cat] || x.emoji || '📦' } : x) }));
     pushToast(`อัปเดต "${patch.name}" แล้ว`);
   };
   // รวมไฟล์ import เข้าคลังเดิม: ชื่อซ้ำ → จำนวนบวกเพิ่ม, ต้นทุนเอาสูงสุด, ราคาขายคงเดิม · ชื่อใหม่ → เพิ่มรายการ
@@ -1767,8 +1870,8 @@ function App() {
     return { result, added, merged };
   };
   const importStockItems = (items) => {
-    let res;
-    setState((s) => { res = mergeImport(s.stock, items, 'st'); return { ...s, stock: res.result }; });
+    const res = mergeImport(stock, items, 'st');   // นับไว้แสดงข้อความ (updater ยังไม่รันตรงนี้ อ่านผลจากในนั้นไม่ได้)
+    setState((s) => ({ ...s, stock: mergeImport(s.stock, items, 'st').result }));
     pushToast(`นำเข้าสต็อกคลินิก — เพิ่มใหม่ ${res.added}` + (res.merged ? ` · รวมของเดิม ${res.merged} (บวกจำนวน/ต้นทุนสูงสุด)` : '') + ' รายการ');
   };
   /* ── เพ็ทช้อป: คลังแยกของตัวเอง (shopStock) ── */
@@ -1777,9 +1880,9 @@ function App() {
     setState((s) => ({ ...s, shopStock: [...(s.shopStock || s.stock || []), { ...item, id: 'sh' + Date.now(), emoji: EMO[item.cat] || '📦' }] }));
     pushToast(`เพิ่ม "${item.name}" เข้าเพ็ทช้อปแล้ว`);
   };
-  const updateShopItem = (id, patch) => {
+  const updateShopItem = (id, patch, orig) => {
     const EMO = { 'ยา': '💊', 'เวชภัณฑ์': '🩹', 'อาหาร': '🥫', 'ของใช้': '🧸' };
-    setState((s) => ({ ...s, shopStock: (s.shopStock || s.stock || []).map((x) => x.id === id ? { ...x, ...patch, emoji: EMO[patch.cat] || x.emoji || '📦' } : x) }));
+    setState((s) => ({ ...s, shopStock: (s.shopStock || s.stock || []).map((x) => x.id === id ? { ...x, ...itemPatch(x, patch, orig), emoji: EMO[patch.cat] || x.emoji || '📦' } : x) }));
     pushToast(`อัปเดต "${patch.name}" แล้ว`);
   };
   const deleteShopItem = (id) => {
@@ -1791,8 +1894,8 @@ function App() {
   setState((s) => ({ ...s, shopStock: (s.shopStock || s.stock || []).map((x) => x.id === id ? { ...x, qty: Math.max(0, x.qty + d) } : x) }));
   const clearShop = () => { setState((s) => ({ ...s, shopStock: [] })); pushToast('ล้างสินค้าเพ็ทช้อปทั้งหมดแล้ว'); };
   const importShopItems = (items) => {
-    let res;
-    setState((s) => { res = mergeImport(s.shopStock || s.stock || [], items, 'sh'); return { ...s, shopStock: res.result }; });
+    const res = mergeImport(shopStock, items, 'sh');
+    setState((s) => ({ ...s, shopStock: mergeImport(s.shopStock || s.stock || [], items, 'sh').result }));
     pushToast(`นำเข้าเพ็ทช้อป — เพิ่มใหม่ ${res.added}` + (res.merged ? ` · รวมของเดิม ${res.merged} (บวกจำนวน/ต้นทุนสูงสุด)` : '') + ' รายการ');
   };
 
@@ -1819,7 +1922,7 @@ function App() {
         while (pool.length && num == null) { const c = pool.shift(); if (!used.has(_fmtNo(year, c))) num = c; }
         if (num == null) { do { seq += 1; } while (used.has(_fmtNo(year, seq))); num = seq; }
         const no = _fmtNo(year, num); used.add(no);
-        return { uid: 'orphan-' + o.q, no, date: o.date, type: 'opd', svcType: o.svcType, petName: o.petName, ownerName: o.ownerName, hn: o.hn, q: o.q,
+        return { uid: _finUid((s.queue || []).find((x) => x.q === o.q) || o), no, date: o.date, type: 'opd', svcType: o.svcType, petName: o.petName, ownerName: o.ownerName, hn: o.hn, q: o.q,
           items: o.items, method: 'เงินสด', total: o.paid, noVat: o.items.filter((c) => c[4] === 'shop').reduce((t, c) => t + c[1] * c[2], 0), restoredAt: todayISO() };
       });
       return { ...s, receipts: [...(s.receipts || []), ...add], receiptSeq: { ...(s.receiptSeq || {}), [year]: seq }, receiptVoids: { ...(s.receiptVoids || {}), [year]: pool } };
@@ -1864,7 +1967,7 @@ function App() {
   // เลข HN/คิวอาจถูกเลื่อนระหว่างเปิดเคสอยู่ (ชนกับอีกเครื่อง) → ตามด้วย uid ไม่ใช่เลข ไม่งั้นหน้าเคสสลับเป็นตัวอื่น
   const caseQItem = caseCtx
     ? (caseCtx.admItem
-        ? { ...(admitted.find((a) => a.id === caseCtx.admItem.id) || caseCtx.admItem), status: 'admitted' }
+        ? { ...(admitted.find((a) => a.id === caseCtx.admItem.id) || { ...caseCtx.admItem, _gone: true }), status: 'admitted' }
         : caseCtx.quid ? queue.find((x) => x.uid === caseCtx.quid) : (caseCtx.q ? queue.find((x) => x.q === caseCtx.q) : null))
     : null;
   const caseHn = caseCtx ? ((caseQItem && caseQItem.hn) || caseCtx.hn) : null;
@@ -1979,7 +2082,7 @@ function App() {
           notePresets={notePresets} onSavePresets={saveNotePresets} pushToast={pushToast} ownerMode={isOwner} /> :
           null}
           {page === 'case' && casePet ?
-          <CaseView pet={casePet} queueItem={caseQItem}
+          <CaseView key={caseCtx.v || 0} pet={casePet} queueItem={caseQItem} onReload={() => setCaseCtx((c) => c && { ...c, v: (c.v || 0) + 1 })}
           vets={vets} assistants={assistants} services={services} stock={stock} shopStock={shopStock} allPets={pets} appointments={appointments}
           queue={queue} onReassignVisitStaff={reassignVisitStaff}
           onBack={() => {setPage('dashboard');setCaseCtx(null);}}

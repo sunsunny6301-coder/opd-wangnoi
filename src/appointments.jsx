@@ -1256,7 +1256,14 @@ function ApptFormModal({ pets, defaultDate, defaultPet, defaultType, editAppt, o
       footer={<>
         <button className="btn" onClick={onClose}>ยกเลิก</button>
         <button className="btn btn-primary" disabled={!canSave}
-          onClick={() => onSave(resetReminderIfMoved(editAppt, { ...f, id: f.id || 'apt' + Date.now() }))}>
+          onClick={() => {
+            const full = resetReminderIfMoved(editAppt, { ...f, id: f.id || 'apt' + Date.now() });
+            if (!editAppt) { onSave(full); return; }
+            // แก้นัดเดิม: ส่งเฉพาะช่องที่แก้ — ฟอร์มเปิดค้างอยู่ ผลการโทร/สถานะ SMS ที่อีกเครื่องเพิ่งบันทึกต้องไม่ถูกทับ
+            const patch = { id: editAppt.id, hn: full.hn, petName: full.petName };
+            Object.keys(full).forEach((k) => { if (!window.opdSame(full[k], editAppt[k])) patch[k] = full[k]; });
+            onSave(patch);
+          }}>
           <Icon name="check" size={16} /> บันทึกนัด
         </button>
       </>}

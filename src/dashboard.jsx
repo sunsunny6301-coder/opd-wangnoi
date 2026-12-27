@@ -669,7 +669,7 @@ function AdmittedPanel({ admitted, onUpdateAdmitted, onDischargeAdmitted, onOpen
   const saveRecord = (admId) => {
     const adm = admitted.find((a) => a.id === admId); if (!adm) return;
     const charges = newRec.charges.filter((c) => c.name.trim() && c.price).map((c) => [c.name, parseInt(c.qty) || 1, parseFloat(c.price) || 0]);
-    onUpdateAdmitted(admId, { ...adm, dailyRecords: [...(adm.dailyRecords || []), { date: today, note: newRec.note, charges }] });
+    onUpdateAdmitted(admId, { ...adm, dailyRecords: [...(adm.dailyRecords || []), { rid: window.opdUid(), date: today, note: newRec.note, charges }] });
     setAddingFor(null); setNewRec({ note: '', charges: [{ name: '', qty: 1, price: '' }] });
   };
 

@@ -1413,7 +1413,7 @@ function ReportsView({ pets, queue, stock, shopStock = [], services = [], receip
                     {onCancelReceipt && (
                       <button title={`ยกเลิกใบเสร็จ ${r.no}`}
                         style={{ background: '#FDECEA', border: '1px solid #D98880', borderRadius: 6, color: '#8C3028', fontSize: 11, padding: '2px 8px', cursor: 'pointer', flexShrink: 0, lineHeight: 1.5 }}
-                        onClick={() => { if (confirm(`คุณต้องการลบใบเสร็จเลขที่ ${r.no} ใช่ไหม?\n\nเลขนี้จะถูกนำกลับมาใช้ใหม่ในการคิดเงินครั้งถัดไป และจะไม่ถูกนับในสรุป PDF/Excel`)) onCancelReceipt(r.no); }}>
+                        onClick={() => { if (confirm(`คุณต้องการลบใบเสร็จเลขที่ ${r.no} ใช่ไหม?\n\nเลขนี้จะถูกนำกลับมาใช้ใหม่ในการคิดเงินครั้งถัดไป และจะไม่ถูกนับในสรุป PDF/Excel`)) onCancelReceipt(r.no, r); }}>
                         ยกเลิก
                       </button>
                     )}
@@ -1593,7 +1593,7 @@ function ReportsView({ pets, queue, stock, shopStock = [], services = [], receip
           services={services} stock={stock} shopStock={shopStock} pins={chargePins}
           onClose={() => setEditReceipt(null)}
           onOpenPet={onOpenPet}
-          onSave={(patch) => { onUpdateReceipt && onUpdateReceipt(editReceipt.no, patch); setEditReceipt(null); }}
+          onSave={(patch) => { onUpdateReceipt && onUpdateReceipt(editReceipt.no, patch, editReceipt); setEditReceipt(null); }}
         />
       ) : null}
     </div>

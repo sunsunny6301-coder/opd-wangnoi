@@ -224,7 +224,7 @@ function PetShop({ stock, onCheckout, previewReceiptNo, onDeleteItem, onAddItem,
   const openEdit = (p) => { setEditItem(p); setEf({ qty: String(p.qty ?? ''), price: String(p.price ?? ''), name: p.name, cost: String(p.cost ?? '') }); };
   const saveEdit = () => {
     if (!editItem) return;
-    onUpdateItem && onUpdateItem(editItem.id, { ...editItem, qty: parseInt(ef.qty) || 0, price: parseFloat(ef.price) || 0, cost: parseFloat(ef.cost) || 0 });
+    onUpdateItem && onUpdateItem(editItem.id, { ...editItem, qty: parseInt(ef.qty) || 0, price: parseFloat(ef.price) || 0, cost: parseFloat(ef.cost) || 0 }, editItem);
     setEditItem(null);
   };
 
@@ -432,6 +432,7 @@ function StockView({ stock, onAdjust, onAddItem, onImportStock, onDeleteItem, on
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [editId, setEditId] = useState(null);
+  const [editOrig, setEditOrig] = useState(null);   // ค่าตอนเปิดฟอร์ม ใช้หาว่าแก้ช่องไหน/จำนวนเปลี่ยนเท่าไร
   const [ef, setEf] = useState(null); // edit form state
   const [nf, setNf] = useState({ name: '', cat: 'ยา', unit: 'เม็ด', qty: '', min: '', price: '', cost: '', dose: '', exp: '' });
 
@@ -460,7 +461,7 @@ function StockView({ stock, onAdjust, onAddItem, onImportStock, onDeleteItem, on
   });
 
   const startEdit = (s) => {
-    setEditId(s.id);
+    setEditId(s.id); setEditOrig(s);
     setEf({ name: s.name, cat: s.cat || 'ยา', unit: s.unit || '', qty: String(s.qty ?? ''), min: String(s.min ?? ''), price: String(s.price ?? ''), cost: String(s.cost ?? ''), dose: s.dose || '', exp: s.exp || '' });
     setConfirmDeleteId(null);
   };
@@ -470,7 +471,7 @@ function StockView({ stock, onAdjust, onAddItem, onImportStock, onDeleteItem, on
       name: ef.name.trim(), cat: ef.cat, unit: ef.unit.trim(),
       qty: parseInt(ef.qty) || 0, min: parseInt(ef.min) || 0,
       price: parseFloat(ef.price) || 0, cost: parseFloat(ef.cost) || 0, dose: ef.dose, exp: ef.exp || '',
-    });
+    }, editOrig);
     setEditId(null); setEf(null);
   };
 

@@ -632,7 +632,7 @@ function ChargeSetModal({ sets, services, stock, shopStock, pins = [], onSave, o
   );
 }
 
-function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shopStock = [], allPets, appointments = [], queue = [], onReassignVisitStaff, onBack, onFinish, onAddVet, onDeleteVet, onAddAssistant, onDeleteAssistant, onAddAdmitted, onUpdateAdmitted, onDischargeAdmitted, onAddAdmitPayment, onDeleteAdmitPayment, onAddAppointment, onUpdateAppointment, onDeleteAppointment, pushToast, onUpdatePet, onUpdateOwnerFor, onUpdateVisit, onAddService, onDeleteService, onUpdateService, onSaveDraft, onAutoDraft, previewReceiptNo, notePresets, onSavePresets, chargeSets = [], onSaveChargeSets, chargePins = [], onSaveChargePins }) {
+function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shopStock = [], allPets, appointments = [], queue = [], onReassignVisitStaff, onBack, onFinish, onAddVet, onDeleteVet, onAddAssistant, onDeleteAssistant, onAddAdmitted, onUpdateAdmitted, onDischargeAdmitted, onAddAdmitPayment, onDeleteAdmitPayment, onAddAppointment, onUpdateAppointment, onDeleteAppointment, pushToast, onUpdatePet, onUpdateOwnerFor, onUpdateVisit, onAddService, onDeleteService, onUpdateService, onSaveDraft, onAutoDraft, onReload, previewReceiptNo, notePresets, onSavePresets, chargeSets = [], onSaveChargeSets, chargePins = [], onSaveChargePins }) {
   const latestWeight = pet.visits.length ? pet.visits[0].weight : pet.weight;
   // เคสที่ชำระแล้ว: ร่างที่ค้างจากก่อนปิดเคส (ไม่มีป้าย onDone) เก่ากว่าประวัติ/ใบเสร็จ → ไม่ใช้
   // ไม่งั้นเปิดเคสเดิมแล้วบิลว่าง กดบันทึก = ยกเลิกใบเสร็จทั้งใบ
@@ -710,7 +710,11 @@ function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shop
   const setR = (k) => (e) => setRec({ ...rec, [k]: e.target.value });
   const setRv = (k) => (v) => setRec((r) => ({ ...r, [k]: v }));   // ช่องจัดรูปแบบ (RichTextArea ส่งค่ามาตรงๆ)
   // เปิดหน้าต่างแก้ไขข้อมูลสัตว์ (รวมข้อควรระวัง/แพ้ยา)
-  const openPetEdit = () => setEditPetInfo({ kind: 'pet', name: pet.name, species: pet.species || 'สุนัข', breed: pet.breed || '', sex: pet.sex || 'ผู้', sterilized: pet.sterilized === true ? 'true' : pet.sterilized === false ? 'false' : '', color: pet.color || '', birth: pet.birth || '', caution: pet.caution || '', allergy: pet.allergy || '', deceased: !!pet.deceased, deceasedDate: pet.deceasedDate || todayISO(), deceasedCause: pet.deceasedCause || '' });
+  const petFormInit = useRef(null);
+  const ownerForm = (pet) => ({ kind: 'owner', ownerName: pet.owner.name, phone: (pet.owner.phone && pet.owner.phone !== '-') ? pet.owner.phone : '', altPhones: (pet.owner.altPhones || []).map((x) => ({ ...x })) });
+  const openForm = (v) => { petFormInit.current = v; setEditPetInfo(v); };
+  const openPetEdit = () => openForm(petForm(pet));
+  const petForm = (pet) => ({ kind: 'pet', name: pet.name, species: pet.species || 'สุนัข', breed: pet.breed || '', sex: pet.sex || 'ผู้', sterilized: pet.sterilized === true ? 'true' : pet.sterilized === false ? 'false' : '', color: pet.color || '', birth: pet.birth || '', caution: pet.caution || '', allergy: pet.allergy || '', deceased: !!pet.deceased, deceasedDate: pet.deceasedDate || todayISO(), deceasedCause: pet.deceasedCause || '' });
   // เปิด modal แก้ไขประวัติ visit (normalize รายการเป็น object พร้อม stockId/origin)
   // ประวัติเคสอาบน้ำตัดขน? — ยึดประเภทคิว (กติกาเดียวกับหน้าผลงานรายคน) · คิวเก่าไม่มีแล้วดูชื่อผู้ช่วย/รายการแรก
   const isGroomVisit = (v) => {
@@ -731,6 +735,14 @@ function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shop
   });
   const isEditMode = queueItem && (queueItem.status === 'cashier' || queueItem.status === 'done');
   const isAdmittedMode = queueItem?.status === 'admitted';
+  // เปิดเคสนี้ค้างอยู่ แล้วอีกเครื่องจบ/ส่งแคชเชียร์/แอดมิด/ลบคิวไปก่อน → ห้ามบันทึกทับจากหน้านี้ (จะไปแก้หรือยกเลิกใบเสร็จที่เขาเพิ่งออก)
+  const openedAs = useRef(queueItem ? queueItem.status : null);
+  const taken = !openedAs.current ? '' : !queueItem ? 'คิวนี้ถูกยกเลิกจากอีกเครื่องแล้ว'
+    : queueItem._gone ? 'เคสนี้จำหน่ายไปแล้วจากอีกเครื่อง'
+    : (openedAs.current === 'done' || openedAs.current === 'admitted' || queueItem.status === openedAs.current) ? ''
+    : queueItem.status === 'done' ? `อีกเครื่องจบเคสนี้ไปแล้ว${queueItem.paid ? ' ' + fmtB(queueItem.paid) : ''}`
+    : queueItem.status === 'cashier' ? 'อีกเครื่องส่งเคสนี้ไปแคชเชียร์แล้ว' : queueItem.status === 'admitted' ? 'อีกเครื่องแอดมิดเคสนี้แล้ว' : '';
+  const blocked = () => { if (taken) pushToast && pushToast(`⚠️ ${taken} — ไม่ได้บันทึกจากหน้านี้`); return !!taken; };
   // ── ประวัติน้ำหนัก (เรียงเก่า→ใหม่) — ใช้ทั้งกราฟและลูกศรเทียบครั้งก่อน ──
   // ตัด "ครั้งนี้" ออก (เปิดเคสเดิมกลับเข้ามาแก้) ไม่งั้นจะเทียบกับตัวเอง = ไม่เปลี่ยนแปลงเสมอ
   const weightHistory = useMemo(() => {
@@ -754,21 +766,22 @@ function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shop
   // จุดบนกราฟ = ประวัติ + น้ำหนักที่กำลังคีย์วันนี้ (ถ้ายังไม่ได้บันทึก)
   const weightPoints = hasCurWeight ? [...weightHistory, { date: todayISO(), w: curWeight, today: true }] : weightHistory;
   const saveAdmittedRecord = () => {
-    if (!onUpdateAdmitted) return;
+    if (!onUpdateAdmitted || blocked()) return;
     const today = todayISO();
-    const dailyRec = { date: today, vet: rec.vet, weight: rec.weight, cc: rec.cc, pe: rec.pe, dx: rec.dx, plan: rec.plan, media: media.filter((m) => !m.session), charges: charges.map((c) => [c[0], c[1], c[2], c[3] || null, c[4] || null]) };
+    const dailyRec = { rid: window.opdUid(), date: today, vet: rec.vet, weight: rec.weight, cc: rec.cc, pe: rec.pe, dx: rec.dx, plan: rec.plan, media: media.filter((m) => !m.session), charges: charges.map((c) => [c[0], c[1], c[2], c[3] || null, c[4] || null]) };
     onUpdateAdmitted(queueItem.id, { ...queueItem, dailyRecords: [...(queueItem.dailyRecords || []), dailyRec] });
     pushToast && pushToast(`บันทึกการรักษา ${pet.name} (${today}) เรียบร้อย`);
     onBack();
   };
   // เปิด modal แก้ไข "บันทึกรายวัน" ของเคสแอดมิด (ยังไม่จำหน่าย → ยังไม่ตัดสต็อก/ยังไม่ออกใบเสร็จ แก้ได้อิสระ)
   const openEditDaily = (r, i) => setEditDaily({
-    _i: i, date: r.date || todayISO(), vet: r.vet || '', weight: r.weight ?? '',
+    _i: i, _rec: r, date: r.date || todayISO(), vet: r.vet || '', weight: r.weight ?? '',
     cc: r.cc || r.note || '', pe: r.pe || '', dx: r.dx || '', plan: r.plan || '', media: r.media || [],
     items: (r.charges || []).map((c) => Array.isArray(c)
       ? { name: c[0] || '', qty: Number(c[1]) || 1, price: Number(c[2]) || 0, stockId: c[3] || null, origin: c[4] || null }
       : { name: (c && c.name) || '', qty: Number(c && c.qty) || 1, price: Number(c && c.price) || 0, stockId: (c && c.stockId) || null, origin: (c && c.origin) || null }),
   });
+  const dailyAt = (rec) => { const l = queueItem.dailyRecords || []; const i = l.indexOf(rec); return i >= 0 ? i : l.findIndex((x) => (rec.rid ? x.rid === rec.rid : window.opdSame(x, rec))); };
   // เขียนทับ dailyRecords ทั้งชุด (แก้/ลบวันใดวันหนึ่ง)
   const putDailyRecords = (list) => onUpdateAdmitted && onUpdateAdmitted(queueItem.id, { ...queueItem, dailyRecords: list });
   // ใบเสร็จตอนจำหน่าย = รายการสะสมทุกวัน + รายการที่คีย์ค้างอยู่วันนี้ (ยังไม่กดบันทึก)
@@ -778,6 +791,7 @@ function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shop
     ...pendingCharges.map((c) => ({ name: c[0], qty: Number(c[1]) || 1, price: Number(c[2]) || 0, noVat: c[4] === 'shop' })),
   ] : null;
   const dischargeAdmitted = (method, paidTotal, billEdits) => {
+    if (blocked()) { setShowReceipt(false); return; }
     const extraRec = pendingCharges.length > 0
       ? { date: todayISO(), vet: rec.vet, weight: rec.weight, cc: rec.cc, pe: rec.pe, dx: rec.dx, plan: rec.plan, media: media.filter((m) => !m.session), charges: pendingCharges.map((c) => [c[0], c[1], c[2], c[3] || null, c[4] || null]) }
       : null;
@@ -821,6 +835,7 @@ function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shop
     q: queueItem?.q,  // ผูกกับเลขคิว เพื่อกันบันทึกประวัติซ้ำเมื่อบันทึกรอบเดิมซ้ำ
   });
   const save = (status, method, paidTotal, billEdits) => {
+    if (blocked()) { setShowReceipt(false); return; }
     onFinish && onFinish({ ...pet, visits: [buildVisit(), ...pet.visits] }, queueItem, status, method, paidTotal, billEdits);
   };
 
@@ -929,7 +944,7 @@ function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shop
               </button>
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-              <button className="btn btn-sm" onClick={() => setEditPetInfo({ kind: 'owner', ownerName: pet.owner.name, phone: (pet.owner.phone && pet.owner.phone !== '-') ? pet.owner.phone : '', altPhones: (pet.owner.altPhones || []).map((x) => ({ ...x })), allHouse: true })}><Icon name="edit" size={14} /> แก้ไข</button>
+              <button className="btn btn-sm" onClick={() => openForm({ ...ownerForm(pet), allHouse: true })}><Icon name="edit" size={14} /> แก้ไข</button>
               <button className="btn btn-sm" style={{ color: 'var(--blush-deep)', fontSize: 12 }} onClick={() => setShowVaccineHistory(!showVaccineHistory)}><Icon name="syringe" size={14} /> ประวัติวัคซีน</button>
             </div>
           </div>
@@ -1067,9 +1082,9 @@ function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shop
                         </div>
                         {/* แก้ไข/ลบบันทึกรายวันได้ก่อนจำหน่าย — ยังไม่ออกใบเสร็จ ยังไม่ตัดสต็อก จึงไม่กระทบอะไร */}
                         <button className="btn btn-sm no-print" style={{ padding: '2px 8px', fontSize: 12 }} onClick={() => openEditDaily(r, i)}>แก้ไข</button>
-                        {delDaily === i ? (
+                        {delDaily && dailyAt(delDaily) === i ? (
                           <button className="btn btn-sm no-print" style={{ padding: '2px 8px', fontSize: 12, background: 'var(--blush-deep)', color: '#fff', fontWeight: 700 }}
-                            onClick={() => { putDailyRecords((queueItem.dailyRecords || []).filter((_, ix) => ix !== i)); setDelDaily(null); pushToast && pushToast(`ลบบันทึกวันที่ ${r.date} แล้ว`); }}>ยืนยันลบ</button>
+                            onClick={() => { putDailyRecords((queueItem.dailyRecords || []).filter((x) => x !== r)); setDelDaily(null); pushToast && pushToast(`ลบบันทึกวันที่ ${r.date} แล้ว`); }}>ยืนยันลบ</button>
                         ) : (
                           <button className="btn btn-sm no-print" style={{ padding: '2px 8px', fontSize: 12, color: 'var(--blush-deep)' }} onClick={() => setDelDaily(i)}>🗑</button>
                         )}
@@ -1235,6 +1250,13 @@ function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shop
             );
           })() : null}
 
+          {taken ? (
+            <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', padding: '12px 16px', borderRadius: 'var(--radius-sm)', background: 'var(--blush-soft)', border: '1.5px solid var(--blush-deep)' }}>
+              <b style={{ flex: 1, minWidth: 220, color: 'var(--blush-deep)' }}>⚠️ {taken} — บันทึกจากหน้านี้ไม่ได้ กันข้อมูลทับกัน</b>
+              {queueItem && !queueItem._gone && onReload ? <button className="btn" onClick={onReload}>ดูข้อมูลล่าสุดของเคสนี้</button> : null}
+              <button className="btn btn-primary" onClick={onBack}>กลับหน้าคิว</button>
+            </div>
+          ) : (
           <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
             <button className="btn btn-lg" onClick={() => {
               if (queueItem?.q && onSaveDraft) {
@@ -1276,6 +1298,7 @@ function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shop
               </>
             )}
           </div>
+          )}
         </div>
 
         {/* ── right: history + เครื่องคิดเลข (วางไว้ใต้ประวัติ) ── */}
@@ -1547,13 +1570,14 @@ function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shop
             const cleanItems = (patch.items || []).filter((it) => String(it.name || '').trim())
               .map((it) => [String(it.name).trim(), Number(it.qty) || 1, Number(it.price) || 0, it.stockId || null, it.origin || null]);
             const nextPatch = { ...patch, items: cleanItems };
-            const visits = pet.visits.map((x) => x === _orig ? { ..._orig, ...nextPatch, weight: parseFloat(nextPatch.weight) || _orig.weight } : x);
+            const to = { ..._orig, ...nextPatch, weight: parseFloat(nextPatch.weight) || _orig.weight };
+            const visits = pet.visits.map((x) => x === _orig ? to : x);
             const updatedPet = { ...pet, visits };
             // ซิงก์กลับใบเสร็จที่ผูกกัน (hn|q|วันที่เดิม) ผ่าน onUpdateVisit ถ้ามี ไม่งั้น fallback เป็น onUpdatePet
             const oldItems = (_orig.items || []).map((it) => Array.isArray(it)
               ? [it[0] || '', Number(it[1]) || 1, Number(it[2]) || 0, it[3] || null, it[4] || null]
               : [it.name || '', Number(it.qty) || 1, Number(it.price) || 0, it.stockId || null, it.origin || null]);
-            if (onUpdateVisit) onUpdateVisit(updatedPet, { hn: pet.hn, q: _orig.q || '', oldDate: _orig.date, newDate: nextPatch.date || _orig.date, items: cleanItems, oldItems });
+            if (onUpdateVisit) { if (onUpdateVisit(updatedPet, { hn: pet.hn, q: _orig.q || '', oldDate: _orig.date, newDate: nextPatch.date || _orig.date, items: cleanItems, oldItems, from: _orig, to }) === false) return; }
             else onUpdatePet && onUpdatePet(updatedPet);
             // เปลี่ยนชื่อช่าง/หมอ → ซิงก์ draft ในคิวด้วย (ประวัติถูกแก้ไปแล้วข้างบน · เรียกซ้ำได้ผลเท่าเดิม)
             if (_groom && onReassignVisitStaff && (String(patch.vet || '') !== String(_orig.vet || '') || String(patch.medVet || '') !== String(_orig.medVet || ''))) {
@@ -1673,7 +1697,9 @@ function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shop
             const d = editDaily;
             const cleanCharges = (d.items || []).filter((it) => String(it.name || '').trim())
               .map((it) => [String(it.name).trim(), Number(it.qty) || 1, Number(it.price) || 0, it.stockId || null, it.origin || null]);
-            const next = (queueItem.dailyRecords || []).map((r, ix) => ix === d._i
+            const at = dailyAt(d._rec);
+            if (at < 0) { pushToast && pushToast('❌ บันทึกวันนี้เพิ่งถูกแก้หรือลบจากอีกเครื่อง — กรุณาเปิดแก้ใหม่'); setEditDaily(null); return; }
+            const next = (queueItem.dailyRecords || []).map((r, ix) => ix === at
               ? { ...r, date: d.date || r.date, vet: d.vet, weight: d.weight, cc: d.cc, pe: d.pe, dx: d.dx, plan: d.plan, media: d.media || [], charges: cleanCharges }
               : r);
             putDailyRecords(next);
@@ -1734,7 +1760,10 @@ function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shop
         <Modal title={editPetInfo.kind === 'pet' ? 'แก้ไขข้อมูลสัตว์เลี้ยง' : 'แก้ไขข้อมูลเจ้าของ'} onClose={() => setEditPetInfo(null)} footer={<>
           <button className="btn" onClick={() => setEditPetInfo(null)}>ยกเลิก</button>
           <button className="btn btn-primary" onClick={() => {
-            const f = editPetInfo;
+            const f = { ...editPetInfo }, init = petFormInit.current || {};
+            // ช่องที่ไม่ได้แตะ → ใช้ค่าล่าสุด (อีกเครื่องอาจเพิ่งแก้ระหว่างที่ฟอร์มนี้เปิดอยู่)
+            const fresh = f.kind === 'pet' ? petForm(pet) : ownerForm(pet);
+            Object.keys(fresh).forEach((k) => { if (window.opdSame(f[k], init[k])) f[k] = fresh[k]; });
             if (f.kind === 'pet') onUpdatePet && onUpdatePet({ ...pet, name: f.name.trim() || pet.name, species: f.species || pet.species, breed: f.breed, sex: f.sex, sterilized: f.sterilized === 'true' ? true : f.sterilized === 'false' ? false : null, color: f.color, birth: f.birth, caution: (f.caution || '').trim(), allergy: (f.allergy || '').trim(),
               // เสียชีวิต — ไม่ลบข้อมูลใดๆ แค่ทำเครื่องหมาย · ยกเลิกเครื่องหมายได้ถ้ากดผิด
               deceased: !!f.deceased, deceasedDate: f.deceased ? (f.deceasedDate || todayISO()) : undefined, deceasedCause: f.deceased ? (f.deceasedCause || '').trim() : undefined });
