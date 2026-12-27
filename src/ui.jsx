@@ -101,19 +101,22 @@ const todayTH = () => new Date().toLocaleDateString('th-TH', { weekday: 'long', 
 const dateTH = (iso) => new Date(iso + 'T00:00:00').toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' });
 const timeNow = () => new Date().toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' });
 
-function calcAge(birth) {
-  if (!birth) return '';
-  const b = new Date(birth), n = new Date();
-  if (isNaN(b.getTime())) return '';
-  // วันเกิดล้ำอนาคต (คีย์ผิด) — สูตรลบเดือนจะติดลบแล้วพลิกเป็น "11 เดือน" ทั้งที่เพิ่งเกิด
-  if (b > n) return 'แรกเกิด';
-  let y = n.getFullYear() - b.getFullYear();
-  let m = n.getMonth() - b.getMonth();
-  // ยังไม่ถึงวันครบเดือน → ยังไม่นับเดือนนั้น (ไม่งั้นเกิด 31 ก.ค. พอขึ้น 1 ส.ค. กลายเป็น "1 เดือน" ทันที)
-  if (n.getDate() < b.getDate()) m--;
-  if (m < 0) { y--; m += 12; }
-  if (y <= 0) return m > 0 ? `${m} เดือน` : 'แรกเกิด';
-  return m > 0 ? `${y} ปี ${m} ด.` : `${y} ปี`;
+// อายุแบบ ปี เดือน วัน (นับตามปฏิทินจริง) เช่น "4 ปี 2 เดือน 5 วัน" · หน่วยที่เป็น 0 ไม่แสดง
+// until = นับถึงวันไหน (สัตว์ที่เสียชีวิตแล้ว = วันที่เสีย) ไม่ส่งมา = วันนี้
+function calcAge(birth, until) {
+  // แยกเป็นวันแบบ local (new Date('YYYY-MM-DD') เป็น UTC)
+  const parse = (s) => { const [y, m, d] = String(s || '').slice(0, 10).split('-').map(Number); return y && m && d ? { y, m: m - 1, d } : null; };
+  const b = parse(birth), n = parse(until || todayISO());
+  if (!b || !n) return '';
+  // วันครบรอบเดือนที่ k หลังเกิด — เดือนนั้นไม่มีวันที่นี้ (เกิด 31) ใช้วันสุดท้ายของเดือน
+  const mark = (k) => { const last = new Date(b.y, b.m + k + 1, 0).getDate(); return Date.UTC(b.y, b.m + k, Math.min(b.d, last)); };
+  const now = Date.UTC(n.y, n.m, n.d);
+  // วันเกิดล้ำอนาคต (คีย์ผิด) หรือเกิดวันนี้
+  if (mark(0) >= now) return 'แรกเกิด';
+  let months = (n.y - b.y) * 12 + (n.m - b.m);
+  if (mark(months) > now) months--;   // ยังไม่ถึงวันครบเดือน → ยังไม่นับเดือนนั้น
+  const y = Math.floor(months / 12), m = months % 12, d = Math.round((now - mark(months)) / 86400000);
+  return [y && `${y} ปี`, m && `${m} เดือน`, d && `${d} วัน`].filter(Boolean).join(' ');
 }
 
 // ── ป้ายบอกว่าสัตว์เสียชีวิตแล้ว — ใช้ทุกที่ที่แสดงชื่อสัตว์ ให้หน้าตาเหมือนกันหมด ──
