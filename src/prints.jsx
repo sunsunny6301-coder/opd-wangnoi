@@ -216,6 +216,7 @@ function TaxInvoice({ items, petName, ownerName, ownerPhone, ownerAddr, ownerTax
 
 function ReceiptModal({ title, items, petName, ownerName, ownerPhone, receiptNo, onClose, onConfirm, confirmLabel, paidAlready, noVat, defaultVatMode }) {
   const [method, setMethod] = useState('เงินสด');
+  const [printed, setPrinted] = useState(false);   // พิมพ์แล้วแต่ยังไม่กดรับชำระ → เตือนว่ายังไม่จบเคส
   const [vatMode, setVatMode] = useState(noVat ? 'none' : (defaultVatMode || 'none'));
   // VAT คิดเฉพาะรายการที่ต้องเสียภาษี — รายการ noVat (สินค้าเพ็ทช้อป) ไม่ถูกคิด VAT
   const hasNoVatItems = (items || []).some((it) => it.noVat);
@@ -249,7 +250,8 @@ function ReceiptModal({ title, items, petName, ownerName, ownerPhone, receiptNo,
   return (
     <Modal title={title || 'ใบเสร็จรับเงิน / ใบกำกับภาษี'} onClose={onClose} wide
       footer={<>
-        <button className="btn no-print" onClick={() => window.print()}><Icon name="printer" size={16} /> พิมพ์ใบเสร็จ</button>
+        {onConfirm && printed ? <span className="no-print" style={{ fontSize: 13, fontWeight: 700, color: 'var(--blush-deep)' }}>⚠️ พิมพ์แล้วแต่ยังไม่ได้บันทึก — กดปุ่มขวาเพื่อจบ</span> : null}
+        <button className="btn no-print" onClick={() => { window.print(); setPrinted(true); }}><Icon name="printer" size={16} /> พิมพ์ใบเสร็จ</button>
         {onConfirm ? (
           <button className="btn btn-primary no-print" onClick={() => onConfirm(method, grandTotal, { ...(editsToSave() || {}), vatMode: noVat ? 'none' : vatMode })}>
             <Icon name="check" size={16} /> {confirmLabel || 'รับชำระเงิน'} — {fmtB(grandTotal)}

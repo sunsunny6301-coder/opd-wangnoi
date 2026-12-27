@@ -677,13 +677,25 @@ function App() {
     setState((s) => ({ ...s, queue: s.queue.map((x) => x.q === qNo ? { ...x, draft: x.status === 'done' ? { ...draft, onDone: true } : draft } : x) }));
   };
 
+  // ร่างอัตโนมัติ: ออกจากหน้าเคสโดยไม่ได้กดจบ (กลับหน้าคิว/กดเมนูอื่น) → เก็บสิ่งที่คีย์ไว้ ไม่ให้หายเงียบ
+  // เฉพาะคิวที่ยังเปิดอยู่จริง (กดจบ/ส่งแคชเชียร์/แอดมิดไปแล้ว = สถานะเปลี่ยนแล้ว → ไม่เก็บ)
+  const autoSaveDraft = (qNo, draft) => {
+    const cur = (stateRef.current.queue || []).find((x) => x.q === qNo);
+    if (!cur || (cur.status !== 'wait' && cur.status !== 'exam')) return;
+    saveDraft(qNo, draft);
+    pushToast(`📝 เก็บที่คีย์ไว้ให้แล้ว — ${qNo} ${cur.petName} ยังไม่จบเคส`);
+  };
+
   const cancelQueue = (item) => {
-    setState((s) => ({
-      ...s,
-      queue: s.queue.filter((x) => x.q !== item.q),
-      // ลูกค้าใหม่ที่เพิ่งลงทะเบียน ยังไม่มีประวัติ → ลบออกด้วย
-      pets: item.isNew ? s.pets.filter((p) => p.hn !== item.hn) : s.pets,
-    }));
+    setState((s) => {
+      const queue = s.queue.filter((x) => x.q !== item.q);
+      // ลูกค้าใหม่ที่เพิ่งลงทะเบียน ยังไม่มีข้อมูลอะไรเลย → ลบออกด้วย
+      // ถ้ามีประวัติ/ใบเสร็จ/คิวอื่น/นัด/แอดมิดแล้ว ห้ามลบ (เช่นยกเลิกคิวซ้ำของตัวที่รักษาจบไปแล้ว — ไม่งั้นประวัติหายทั้งตัว)
+      const pet = s.pets.find((p) => p.hn === item.hn);
+      const used = !!(pet && (pet.visits || []).length) || queue.some((x) => x.hn === item.hn)
+        || [s.receipts, s.appointments, s.admitted].some((l) => (l || []).some((x) => x.hn === item.hn));
+      return { ...s, queue, pets: item.isNew && !used ? s.pets.filter((p) => p.hn !== item.hn) : s.pets };
+    });
     pushToast(`ยกเลิกคิว ${item.q} — ${item.petName} เรียบร้อย`);
   };
 
@@ -1084,8 +1096,14 @@ function App() {
   };
 
   /* ── actions ── */
-  const walkIn = (payload) => {
+  const [dupWalkIn, setDupWalkIn] = useState(null);   // { payload, open } รอเลือก: เปิดคิวเดิม / ออกคิวใหม่
+  const walkIn = (payload, force) => {
     let hn = payload.existingHn, isNew = false, petName, species;
+    // ตัวนี้มีคิวเปิดค้างอยู่ → ถามก่อน (ไม่งั้นจบเคสที่คิวใหม่ แล้วคิวเก่าค้าง "กำลังตรวจ" ตลอด — ไทเกอร์ Q3457/Q3459)
+    if (hn && !force) {
+      const open = (queue || []).filter((x) => x.hn === hn && ['wait', 'exam', 'cashier'].includes(x.status));
+      if (open.length) { setDupWalkIn({ payload, open: open[open.length - 1] }); return; }
+    }
     let newPets = pets;
     if (!hn) {
       const f = payload.newPet;
@@ -1683,7 +1701,7 @@ function App() {
           onAddAppointment={addAppointment} onUpdateAppointment={updateAppointment} onDeleteAppointment={deleteAppointment}
           onUpdateAdmitted={updateAdmitted} onDischargeAdmitted={dischargeAdmitted}
           onAddAdmitted={addAdmitted} onAddAdmitPayment={addAdmitPayment} onDeleteAdmitPayment={deleteAdmitPayment} pushToast={pushToast}
-          onUpdatePet={updatePet} onUpdateOwnerFor={updateOwnerFor} onUpdateVisit={updateVisit} onAddService={addService} onDeleteService={deleteService} onUpdateService={updateService} onSaveDraft={saveDraft} previewReceiptNo={nextReceiptNo().no}
+          onUpdatePet={updatePet} onUpdateOwnerFor={updateOwnerFor} onUpdateVisit={updateVisit} onAddService={addService} onDeleteService={deleteService} onUpdateService={updateService} onSaveDraft={saveDraft} onAutoDraft={autoSaveDraft} previewReceiptNo={nextReceiptNo().no}
           notePresets={notePresets} onSavePresets={saveNotePresets} chargeSets={chargeSets} onSaveChargeSets={saveChargeSets} chargePins={chargePins} onSaveChargePins={saveChargePins} /> :
           null}
           {page === 'appointments' ? <AppointmentsView appointments={appointments} pets={pets} onAdd={addAppointment} onUpdate={updateAppointment} onDelete={deleteAppointment} onOpenPet={openPet} pushToast={pushToast} notePresets={notePresets} onSavePresets={saveNotePresets} smsPresets={smsPresets} onSaveSmsPresets={saveSmsPresets} ownerMode={isOwner}
@@ -1710,6 +1728,17 @@ function App() {
 
       null}
 
+      {dupWalkIn ? (
+        <Modal title="มีคิวเปิดค้างอยู่แล้ว" onClose={() => setDupWalkIn(null)} footer={<>
+          <button className="btn" onClick={() => { const p = dupWalkIn.payload; setDupWalkIn(null); walkIn(p, true); }}>ออกคิวใหม่อีกใบ</button>
+          <button className="btn btn-primary" onClick={() => { const o = dupWalkIn.open; setDupWalkIn(null); openPet(o.hn); }}>เปิดเคสเดิม {dupWalkIn.open.q}</button>
+        </>}>
+          <div style={{ fontSize: 14.5, lineHeight: 1.7 }}>
+            <b>{dupWalkIn.open.petName}</b> อยู่ในคิว <b>{dupWalkIn.open.q}</b> ({{ wait: 'รอตรวจ', exam: 'กำลังตรวจ', cashier: 'รอชำระเงิน' }[dupWalkIn.open.status]} · {dupWalkIn.open.type} · {dupWalkIn.open.time})
+            <div style={{ color: 'var(--ink-soft)', fontSize: 13.5 }}>ถ้าเป็นเคสเดียวกัน ให้เปิดเคสเดิมแล้วกดจบที่นั่น — ออกคิวใหม่แล้วคิวเดิมจะค้างอยู่</div>
+          </div>
+        </Modal>
+      ) : null}
       {showOwnerLock ? (
         <OwnerLockModal pinHash={ownerPinHash} isOwner={isOwner} onUnlock={unlockOwner} onLock={lockOwner} onSetPin={setOwnerPin} onClose={() => setShowOwnerLock(false)} />
       ) : null}

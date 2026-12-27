@@ -504,10 +504,12 @@ function householdOf(pet, pets) {
     mine.length ? ownerPhoneDigits(p.owner).some((d) => mine.includes(d)) : (nm && String(p.owner.name || '').trim() === nm)));
 }
 
-function QueueCard({ item, pet, pets = [], activeHns, onOpen, onOpenCase, onMove, onPay, onCancel, onChangeType, onQueuePet, onNewPetForOwner, zoneBorder }) {
+function QueueCard({ item, pet, pets = [], activeHns, newerDone, onOpen, onOpenCase, onMove, onPay, onCancel, onChangeType, onQueuePet, onNewPetForOwner, zoneBorder }) {
   const meta = STATUS_META[item.status];
   const total = (item.charges || []).reduce((s, [, q, p]) => s + q * p, 0);
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [confirmDup, setConfirmDup] = useState(false);
+  const draftSum = ((item.draft && item.draft.charges) || []).reduce((s, c) => s + (Number(c[1]) || 1) * (Number(c[2]) || 0), 0);
   // แผงเล็กที่กางในการ์ด: 'type' = เปลี่ยนบริการ · 'pet' = เพิ่มสัตว์บ้านนี้เข้าคิว (ซ่อนไว้จนกด)
   const [panel, setPanel] = useState(null);
   const [petPick, setPetPick] = useState(null);   // hn ของสัตว์บ้านเดียวกันที่กำลังเลือกบริการ
@@ -586,6 +588,20 @@ function QueueCard({ item, pet, pets = [], activeHns, onOpen, onOpenCase, onMove
         </div>
       ) : null}
       {item.cc ? <div className="q-cc">{item.cc}</div> : null}
+      {/* คิวซ้ำ: ตัวเดียวกันเข้าคิวใหม่แล้วจบที่คิวใหม่ → ใบนี้ค้าง · ไม่งั้นถ้ามีร่าง = คีย์ค้างไว้ ยังไม่จบ */}
+      {newerDone ? (
+        <div onClick={stop} style={{ marginTop: 6, padding: '7px 9px', borderRadius: 'var(--radius-sm)', background: 'var(--butter-soft)', border: '1px solid var(--butter)', fontSize: 12, lineHeight: 1.5 }}>
+          ⚠️ {item.petName} จบเคสแล้วที่คิว <b>{newerDone.q}</b>{newerDone.paid ? <b> {fmtB(newerDone.paid)}</b> : null} — คิวนี้น่าจะซ้ำ
+          <div style={{ display: 'flex', gap: 5, marginTop: 5 }}>
+            {confirmDup ? <>
+              <button className="btn btn-sm" style={{ flex: 1, fontSize: 12, fontWeight: 700, background: 'var(--blush-soft)', color: 'var(--blush-deep)', borderColor: 'var(--blush-deep)' }} onClick={() => onCancel && onCancel(item)}>ยืนยันลบ {item.q}</button>
+              <button className="btn btn-sm" style={{ fontSize: 12 }} onClick={() => setConfirmDup(false)}>ไม่ใช่</button>
+            </> : <button className="btn btn-sm" style={{ fontSize: 12 }} onClick={() => setConfirmDup(true)}>ลบคิวซ้ำนี้ (ประวัติ/ใบเสร็จไม่หาย)</button>}
+          </div>
+        </div>
+      ) : (item.draft && (item.status === 'wait' || item.status === 'exam')) ? (
+        <div style={{ marginTop: 6, fontSize: 12, fontWeight: 700, color: 'var(--butter-deep)' }}>📝 เก็บไว้ก่อน · ยังไม่จบเคส{draftSum ? ` (คีย์ไว้ ${fmtB(draftSum)})` : ' (ยังไม่มีรายการ)'}</div>
+      ) : null}
       <div className="q-actions" onClick={(e) => e.stopPropagation()}>
         {item.status === 'wait' ? (
           confirmCancel ? (
@@ -1086,6 +1102,14 @@ function Dashboard({ pets, queue, appointments, admitted, receipts = [], loading
   const activeCount = byStatus('wait').length + byStatus('exam').length + byStatus('cashier').length;
   // สัตว์ที่ยังอยู่ในคิว (รอตรวจ/ตรวจ/รอจ่าย) — กันส่งตัวเดิมเข้าคิวซ้ำจากปุ่ม 🐾+
   const activeHns = new Set([...byStatus('wait'), ...byStatus('exam'), ...byStatus('cashier')].map((x) => x.hn));
+  // คิวที่ปิดแล้วล่าสุดของแต่ละตัว — ใบที่ยังเปิดแต่เลขคิวเก่ากว่า = ใบซ้ำที่ค้าง
+  const qNum = (q) => parseInt(String(q || '').replace(/\D/g, ''), 10) || 0;
+  const lastDone = useMemo(() => {
+    const m = {};
+    (queue || []).forEach((x) => { if (x.status === 'done' && (!m[x.hn] || qNum(x.q) > qNum(m[x.hn].q))) m[x.hn] = x; });
+    return m;
+  }, [queue]);
+  const newerDoneOf = (x) => { const d = x.status === 'wait' || x.status === 'exam' ? lastDone[x.hn] : null; return d && qNum(d.q) > qNum(x.q) ? d : null; };
   const nowHM = (typeof timeNow !== 'undefined' ? timeNow() : new Date().toTimeString().slice(0, 5));
 
   const stats = [
@@ -1332,7 +1356,7 @@ function Dashboard({ pets, queue, appointments, admitted, receipts = [], loading
                 {items.length === 0 ?
                     <div className="queue-empty" style={{ background: 'transparent', border: `1.5px dashed ${meta.zoneBorder}`, opacity: .7 }}>— ว่าง —</div> :
                     items.map((item) =>
-                    <QueueCard key={item.q} item={item} pet={pets.find((p) => p.hn === item.hn)} pets={pets} activeHns={activeHns}
+                    <QueueCard key={item.q} item={item} pet={pets.find((p) => p.hn === item.hn)} pets={pets} activeHns={activeHns} newerDone={newerDoneOf(item)}
                     onOpen={onOpenCase} onOpenCase={onOpenCase} onMove={onMove} onPay={onPay} onCancel={onCancelQueue} zoneBorder={meta.zoneBorder}
                     onChangeType={onChangeQueueType}
                     onQueuePet={(hn, type) => onWalkIn({ existingHn: hn, type, cc: '' })}

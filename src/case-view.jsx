@@ -632,7 +632,7 @@ function ChargeSetModal({ sets, services, stock, shopStock, pins = [], onSave, o
   );
 }
 
-function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shopStock = [], allPets, appointments = [], queue = [], onReassignVisitStaff, onBack, onFinish, onAddVet, onDeleteVet, onAddAssistant, onDeleteAssistant, onAddAdmitted, onUpdateAdmitted, onDischargeAdmitted, onAddAdmitPayment, onDeleteAdmitPayment, onAddAppointment, onUpdateAppointment, onDeleteAppointment, pushToast, onUpdatePet, onUpdateOwnerFor, onUpdateVisit, onAddService, onDeleteService, onUpdateService, onSaveDraft, previewReceiptNo, notePresets, onSavePresets, chargeSets = [], onSaveChargeSets, chargePins = [], onSaveChargePins }) {
+function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shopStock = [], allPets, appointments = [], queue = [], onReassignVisitStaff, onBack, onFinish, onAddVet, onDeleteVet, onAddAssistant, onDeleteAssistant, onAddAdmitted, onUpdateAdmitted, onDischargeAdmitted, onAddAdmitPayment, onDeleteAdmitPayment, onAddAppointment, onUpdateAppointment, onDeleteAppointment, pushToast, onUpdatePet, onUpdateOwnerFor, onUpdateVisit, onAddService, onDeleteService, onUpdateService, onSaveDraft, onAutoDraft, previewReceiptNo, notePresets, onSavePresets, chargeSets = [], onSaveChargeSets, chargePins = [], onSaveChargePins }) {
   const latestWeight = pet.visits.length ? pet.visits[0].weight : pet.weight;
   // เคสที่ชำระแล้ว: ร่างที่ค้างจากก่อนปิดเคส (ไม่มีป้าย onDone) เก่ากว่าประวัติ/ใบเสร็จ → ไม่ใช้
   // ไม่งั้นเปิดเคสเดิมแล้วบิลว่าง กดบันทึก = ยกเลิกใบเสร็จทั้งใบ
@@ -674,6 +674,21 @@ function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shop
         : [String(c.name || ''), Number(c.qty) || 1, Number(c.price) || 0, c.stockId || null, c.origin || null]
     )
   );
+  // ── กันของที่คีย์หายตอนออกจากหน้าเคสโดยไม่ได้กดจบ ──
+  // คิวที่ยังเปิด: ออกทางไหนก็เก็บเป็นร่างให้ · เคสที่ไม่มีคิว/ชำระแล้ว/แอดมิด (ไม่มีที่เก็บร่าง): ปุ่มกลับจะถามก่อน
+  const makeDraft = () => ({ cc: rec.cc, pe: rec.pe, dx: rec.dx, plan: rec.plan, vet: rec.vet, medVet: rec.medVet, weight: rec.weight, charges, media: media.filter((m) => !m.session) });
+  const draftStr = JSON.stringify(makeDraft());
+  const leaveRef = useRef({ start: draftStr });
+  Object.assign(leaveRef.current, { now: draftStr, make: makeDraft, q: queueItem?.q, auto: onAutoDraft });
+  useEffect(() => () => {
+    const l = leaveRef.current;
+    if (!l.done && l.q && l.auto && l.now !== l.start) l.auto(l.q, l.make());
+  }, []);
+  const goBack = () => {
+    const canDraft = queueItem?.q && (queueItem.status === 'wait' || queueItem.status === 'exam');
+    if (draftStr !== leaveRef.current.start && !canDraft && !window.confirm('ยังไม่ได้บันทึก — สิ่งที่แก้ในหน้านี้จะหาย\nออกจากหน้านี้เลยไหม?')) return;
+    onBack();
+  };
   const [labelFor, setLabelFor] = useState(null);
   const [showReceipt, setShowReceipt] = useState(false);
   const [showApptForm, setShowApptForm] = useState(false);
@@ -812,7 +827,7 @@ function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shop
   return (
     <div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
-        <button className="btn btn-ghost" onClick={onBack}><Icon name="arrowL" size={17} /> กลับหน้าคิว</button>
+        <button className="btn btn-ghost" onClick={goBack}><Icon name="arrowL" size={17} /> กลับหน้าคิว</button>
         <h1 style={{ fontSize: 20, margin: 0, flex: 1, display: 'inline-flex', alignItems: 'center', gap: 9, flexWrap: 'wrap' }}>
           🐾 {pet.name} ({pet.species} {pet.breed}) <DeceasedTag pet={pet} size="lg" />
         </h1>
@@ -1223,7 +1238,9 @@ function CaseView({ pet, queueItem, vets, assistants = [], services, stock, shop
           <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
             <button className="btn btn-lg" onClick={() => {
               if (queueItem?.q && onSaveDraft) {
-                onSaveDraft(queueItem.q, { cc: rec.cc, pe: rec.pe, dx: rec.dx, plan: rec.plan, vet: rec.vet, medVet: rec.medVet, weight: rec.weight, charges, media: media.filter((m) => !m.session) });
+                leaveRef.current.done = true;
+                onSaveDraft(queueItem.q, makeDraft());
+                pushToast && pushToast(`📝 เก็บไว้แล้ว — ${queueItem.q} ${pet.name} ยังไม่จบเคส (ยังไม่ออกใบเสร็จ)`);
               }
               onBack();
             }}>เก็บไว้ก่อน</button>
